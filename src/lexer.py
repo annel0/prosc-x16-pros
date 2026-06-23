@@ -66,6 +66,7 @@ def tokenize(src: str) -> list[Token]:
     tokens = []
     i = 0
     line = 1
+    defines: dict[str, int] = {}   # simple integer #define constants
 
     while i < len(src):
         # Skip whitespace
@@ -93,8 +94,21 @@ def tokenize(src: str) -> list[Token]:
             i += 2
             continue
 
-        # Preprocessor directive (skip line)
+        # Preprocessor directive
         if src[i] == '#':
+            j = i + 1
+            while j < len(src) and src[j] in ' \t':
+                j += 1
+            m = re.match(r'define\s+([A-Za-z_]\w*)\s+(.+)', src[j:])
+            if m:
+                name = m.group(1)
+                val_str = m.group(2)
+                val_str = re.sub(r'/\*.*?\*/', '', val_str)
+                val_str = val_str.split('//')[0].strip()
+                try:
+                    defines[name] = int(val_str, 0)
+                except ValueError:
+                    pass
             while i < len(src) and src[i] != '\n':
                 i += 1
             continue
@@ -132,12 +146,15 @@ def tokenize(src: str) -> list[Token]:
             i += len(s)
             continue
 
-        # Identifier or keyword
+        # Identifier, keyword, or #define constant
         m = re.match(r'[A-Za-z_]\w*', src[i:])
         if m:
             word = m.group()
-            tt = KEYWORDS.get(word, TT.IDENT)
-            tokens.append(Token(tt, word, line))
+            if word in defines:
+                tokens.append(Token(TT.INT_LIT, defines[word], line))
+            else:
+                tt = KEYWORDS.get(word, TT.IDENT)
+                tokens.append(Token(tt, word, line))
             i += len(word)
             continue
 

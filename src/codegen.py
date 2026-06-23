@@ -465,10 +465,7 @@ class Codegen:
             lcont = self.label()
             lend = self.label()
             if stmt.init:
-                self._emit_stmt(stmt.init if not isinstance(stmt.init, ExprStmt)
-                                else stmt.init, ret_label)
-                if isinstance(stmt.init, ExprStmt):
-                    self._emit_expr(stmt.init.expr)
+                self._emit_stmt(stmt.init, ret_label)
             self._loops.append((lcont, lend))
             self.emit(f'{lloop}:')
             if stmt.cond:

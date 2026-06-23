@@ -55,6 +55,16 @@ void pros_memcpy(void *dst, const void *src, int count);
 int pros_getkey(void);
 int pros_keypressed(void);
 
+/* ── Graphics (VGA mode 0x13: 320x200, 256 colors) ─────────── */
+void pros_set_vmode(int mode);
+void pros_outb(int port, int val);
+void pros_plot(int x, int y, int color);
+void pros_cls_gfx(int color);
+
+/* Fixed-point math for graphics (4.12 format, 1.0 = 4096) */
+int pros_fpmul(int a, int b);    /* (a*b)>>12 */
+int pros_fpmul2(int a, int b);   /* 2*a*b in 4.12: (a*b)>>11 */
+
 /* ── Limits ─────────────────────────────────────────────────── */
 #define PROS_MAX_PROGRAM_SIZE  32768
 #define PROS_LOAD_SEG          0x1000
