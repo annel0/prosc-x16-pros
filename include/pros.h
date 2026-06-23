@@ -34,6 +34,7 @@ char *pros_int_to_str(int n, char *buf);
 
 /* ── Time ───────────────────────────────────────────────────── */
 void pros_get_time(int *h, int *m, int *s);
+void pros_wait(int ms);
 
 /* ── File system ────────────────────────────────────────────── */
 int  pros_fload(const char *name, int addr);
@@ -64,6 +65,11 @@ void pros_cls_gfx(int color);
 /* Fixed-point math for graphics (4.12 format, 1.0 = 4096) */
 int pros_fpmul(int a, int b);    /* (a*b)>>12 */
 int pros_fpmul2(int a, int b);   /* 2*a*b in 4.12: (a*b)>>11 */
+
+/* Optimized Mandelbrot kernel: returns escape iteration count (0..150)
+   for complex point (cx, cy) given in 4.12 fixed-point. One call per
+   pixel — far faster than computing the inner loop in plain C. */
+int pros_mandel(int cx, int cy);
 
 /* ── Limits ─────────────────────────────────────────────────── */
 #define PROS_MAX_PROGRAM_SIZE  32768

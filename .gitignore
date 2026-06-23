@@ -1,4 +1,6 @@
 *.bin
 *.asm
+!runtime/
+!runtime/pros_runtime.asm
 __pycache__/
 *.pyc
