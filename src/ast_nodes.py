@@ -6,7 +6,7 @@ from typing import Optional, List, Any
 
 @dataclass
 class CType:
-    base: str          # 'int' | 'char' | 'void' | 'unsigned' | 'struct' | 'union'
+    base: str          # 'int' | 'char' | 'void' | 'unsigned' | 'long' | 'struct' | 'union'
     unsigned: bool = False
     ptr_depth: int = 0
     array_sizes: List[int] = field(default_factory=list)
@@ -34,7 +34,11 @@ class CType:
             return 2
         if self.base in ('struct', 'union'):
             return 0   # resolved at codegen time via _struct_sizeof
-        return 1 if self.base == 'char' else 2
+        if self.base == 'char':
+            return 1
+        if self.base == 'long':
+            return 4
+        return 2
 
     def is_ptr(self) -> bool:
         return self.is_fnptr or self.ptr_depth > 0 or bool(self.array_sizes)

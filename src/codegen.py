@@ -91,7 +91,11 @@ class Codegen:
             return 2
         if typ.base in ('struct', 'union'):
             return self._struct_sizeof(typ.struct_name)
-        return 1 if typ.base == 'char' else 2
+        if typ.base == 'char':
+            return 1
+        if typ.base == 'long':
+            return 4
+        return 2
 
     def _sym_type(self, name: str) -> CType:
         if name in self.locals:
@@ -142,7 +146,11 @@ class Codegen:
         if isinstance(expr, BinOp):
             if expr.op in ('==','!=','<','>','<=','>=','&&','||'):
                 return CType('int')
-            return self._expr_type(expr.left)
+            lt = self._expr_type(expr.left)
+            rt = self._expr_type(expr.right)
+            if lt.base == 'long' or rt.base == 'long':
+                return CType('long')
+            return lt
         if isinstance(expr, FieldAccess):
             obj_type = self._expr_type(expr.obj)
             struct_name = obj_type.struct_name
@@ -154,6 +162,37 @@ class Codegen:
 
     def _sizeof_expr(self, expr) -> int:
         return self._ctype_sizeof(self._expr_type(expr))
+
+    def _is_long(self, expr) -> bool:
+        """Return True if expression has type long (32-bit)."""
+        return self._expr_type(expr).base == 'long'
+
+    def _emit_load_long(self, name: str, off_or_global: object):
+        """Load a long variable into DX:AX. 
+        off_or_global: int (bp offset) for locals, str (name) for globals."""
+        if isinstance(off_or_global, int):
+            off = off_or_global
+            self.emit(f'    mov ax, [bp{off:+d}]')
+            self.emit(f'    mov dx, [bp{off+2:+d}]')
+        else:
+            gname = off_or_global
+            self.emit(f'    mov ax, [{gname}]')
+            self.emit(f'    mov dx, [{gname}+2]')
+
+    def _emit_store_long(self, name: str, off_or_global: object):
+        """Store DX:AX into a long variable."""
+        if isinstance(off_or_global, int):
+            off = off_or_global
+            self.emit(f'    mov [bp{off:+d}], ax')
+            self.emit(f'    mov [bp{off+2:+d}], dx')
+        else:
+            gname = off_or_global
+            self.emit(f'    mov [{gname}], ax')
+            self.emit(f'    mov [{gname}+2], dx')
+
+    def _emit_widen_to_long(self):
+        """Sign-extend AX into DX:AX (int -> long promotion)."""
+        self.emit('    cwd')
 
     # ── Load address of lvalue into BX ───────────────────────────────────
 
@@ -199,7 +238,13 @@ class Codegen:
 
     def _emit_expr(self, expr):
         if isinstance(expr, IntLit):
-            self.emit(f'    mov ax, {expr.value & 0xFFFF}')
+            lo = expr.value & 0xFFFF
+            hi = (expr.value >> 16) & 0xFFFF
+            self.emit(f'    mov ax, {lo}')
+            if hi:
+                self.emit(f'    mov dx, {hi}')
+            else:
+                self.emit(f'    xor dx, dx')
 
         elif isinstance(expr, StrLit):
             lbl = self.str_label(expr.raw)
@@ -209,7 +254,9 @@ class Codegen:
             name = expr.name
             if name in self.locals:
                 off, typ = self.locals[name]
-                if typ.is_char() and not typ.array_sizes:
+                if typ.base == 'long' and not typ.ptr_depth:
+                    self._emit_load_long(name, off)
+                elif typ.is_char() and not typ.array_sizes:
                     self.emit(f'    xor ah, ah')
                     self.emit(f'    mov al, [bp{off:+d}]')
                 elif typ.array_sizes or (typ.base in ('struct', 'union') and not typ.ptr_depth):
@@ -219,7 +266,9 @@ class Codegen:
                     self.emit(f'    mov ax, [bp{off:+d}]')
             elif name in self.globals:
                 gv = self.globals[name]
-                if gv.type.array_sizes:
+                if gv.type.base == 'long' and not gv.type.ptr_depth:
+                    self._emit_load_long(name, f'_{name}')
+                elif gv.type.array_sizes:
                     self.emit(f'    mov ax, _{name}')   # array decays to pointer
                 elif gv.type.is_char():
                     self.emit(f'    xor ah, ah')
@@ -327,7 +376,13 @@ class Codegen:
         # Push args right-to-left
         for arg in reversed(expr.args):
             self._emit_expr(arg)
-            self.emit('    push ax')
+            arg_type = self._expr_type(arg)
+            if arg_type.base == 'long' and not arg_type.ptr_depth:
+                # long arg: push hi (DX) then lo (AX) → lo at lower offset in callee
+                self.emit('    push dx')  # hi
+                self.emit('    push ax')  # lo
+            else:
+                self.emit('    push ax')
 
         if fnptr_type is not None:
             # Indirect call via function pointer variable
@@ -341,56 +396,117 @@ class Codegen:
             self.emit(f'    call _{expr.name}')
 
         if expr.args:
-            self.emit(f'    add sp, {len(expr.args) * 2}')
+            total_sz = 0
+            for arg in expr.args:
+                at = self._expr_type(arg)
+                total_sz += 4 if (at.base == 'long' and not at.ptr_depth) else 2
+            self.emit(f'    add sp, {total_sz}')
 
     def _emit_indirect_call(self, expr: IndirectCall):
         """Emit code for (*fp)(args) or expr(args) indirect call."""
         # Push args right-to-left
         for arg in reversed(expr.args):
             self._emit_expr(arg)
-            self.emit('    push ax')
+            arg_type = self._expr_type(arg)
+            if arg_type.base == 'long' and not arg_type.ptr_depth:
+                # long arg: push hi (DX) then lo (AX) → lo at lower offset in callee
+                self.emit('    push dx')  # hi
+                self.emit('    push ax')  # lo
+            else:
+                self.emit('    push ax')
         # Evaluate ptr_expr -> AX, then call via BX
         self._emit_expr(expr.ptr_expr)
         self.emit('    mov bx, ax')
         self.emit('    call bx')
         if expr.args:
-            self.emit(f'    add sp, {len(expr.args) * 2}')
+            total_sz = 0
+            for arg in expr.args:
+                at = self._expr_type(arg)
+                total_sz += 4 if (at.base == 'long' and not at.ptr_depth) else 2
+            self.emit(f'    add sp, {total_sz}')
 
     def _emit_assign(self, expr: Assign):
+        t = self._expr_type(expr.target)
+        is_long_assign = (t.base == 'long' and not t.ptr_depth)
+
         if expr.op == '=':
             self._emit_expr(expr.value)
-            self.emit('    push ax')
-            self._lvalue_addr(expr.target)
-            self.emit('    pop ax')
+            # For long: DX:AX; for others: AX
+            if is_long_assign:
+                self.emit('    push dx')
+                self.emit('    push ax')
+                self._lvalue_addr(expr.target)
+                self.emit('    pop ax')
+                self.emit('    pop dx')
+            else:
+                self.emit('    push ax')
+                self._lvalue_addr(expr.target)
+                self.emit('    pop ax')
         else:
-            # compound: load current, apply op, store
-            self._emit_expr(expr.target)
-            self.emit('    push ax')
-            self._emit_expr(expr.value)
-            self.emit('    mov cx, ax')
-            self.emit('    pop ax')
-            op_map = {'+=': 'add', '-=': 'sub', '&=': 'and', '|=': 'or', '^=': 'xor'}
-            if expr.op in op_map:
-                self.emit(f'    {op_map[expr.op]} ax, cx')
-            elif expr.op == '*=':
-                self.emit('    imul cx')
-            elif expr.op in ('/=', '%='):
-                self.emit('    cwd')
-                self.emit('    idiv cx')
-                if expr.op == '%=':
-                    self.emit('    mov ax, dx')
-            elif expr.op == '<<=':
-                self.emit('    mov cl, cl')
-                self.emit('    shl ax, cl')
-            elif expr.op == '>>=':
-                self.emit('    sar ax, cl')
-            self.emit('    push ax')
-            self._lvalue_addr(expr.target)
-            self.emit('    pop ax')
+            if is_long_assign:
+                # compound long ops: load current long into DX:AX
+                self._emit_expr(expr.target)  # -> DX:AX
+                # save left operand on stack: push DX then AX
+                self.emit('    push dx')
+                self.emit('    push ax')
+                self._emit_expr(expr.value)   # -> right in DX:AX (or AX if int)
+                # promote right to long if needed
+                vt = self._expr_type(expr.value)
+                if vt.base != 'long':
+                    self._emit_widen_to_long()
+                # right: DX:AX; move to CX:BX
+                self.emit('    mov cx, dx')
+                self.emit('    mov bx, ax')
+                # restore left: AX=lo, DX=hi
+                self.emit('    pop ax')
+                self.emit('    pop dx')
+                if expr.op == '+=':
+                    self.emit('    add ax, bx')
+                    self.emit('    adc dx, cx')
+                elif expr.op == '-=':
+                    self.emit('    sub ax, bx')
+                    self.emit('    sbb dx, cx')
+                elif expr.op == '*=':
+                    # simplified: 16x16->32 via MUL (only lo words)
+                    self.emit('    imul bx')  # DX:AX = AX * BX (signed 16x16->32)
+                else:
+                    raise CodegenError(f"Long compound op '{expr.op}' not supported")
+                self.emit('    push dx')
+                self.emit('    push ax')
+                self._lvalue_addr(expr.target)
+                self.emit('    pop ax')
+                self.emit('    pop dx')
+            else:
+                # compound: load current, apply op, store
+                self._emit_expr(expr.target)
+                self.emit('    push ax')
+                self._emit_expr(expr.value)
+                self.emit('    mov cx, ax')
+                self.emit('    pop ax')
+                op_map = {'+=': 'add', '-=': 'sub', '&=': 'and', '|=': 'or', '^=': 'xor'}
+                if expr.op in op_map:
+                    self.emit(f'    {op_map[expr.op]} ax, cx')
+                elif expr.op == '*=':
+                    self.emit('    imul cx')
+                elif expr.op in ('/=', '%='):
+                    self.emit('    cwd')
+                    self.emit('    idiv cx')
+                    if expr.op == '%=':
+                        self.emit('    mov ax, dx')
+                elif expr.op == '<<=':
+                    self.emit('    mov cl, cl')
+                    self.emit('    shl ax, cl')
+                elif expr.op == '>>=':
+                    self.emit('    sar ax, cl')
+                self.emit('    push ax')
+                self._lvalue_addr(expr.target)
+                self.emit('    pop ax')
 
         # Store result
-        t = self._expr_type(expr.target)
-        if t.is_char() and not t.is_ptr():
+        if is_long_assign:
+            self.emit('    mov [bx], ax')
+            self.emit('    mov [bx+2], dx')
+        elif t.is_char() and not t.is_ptr():
             self.emit('    mov [bx], al')
         else:
             self.emit('    mov [bx], ax')
@@ -490,6 +606,92 @@ class Codegen:
             self.emit(f'{lend}:')
             return
 
+        lt = self._expr_type(expr.left)
+        rt = self._expr_type(expr.right)
+        is_long_op = (lt.base == 'long' or rt.base == 'long') and not lt.is_ptr()
+
+        if is_long_op:
+            # ── 32-bit operations: left -> DX:AX, right -> CX:BX ────────────
+            self._emit_expr(expr.left)
+            if lt.base != 'long':
+                self._emit_widen_to_long()
+            # save left DX:AX on stack (push DX first, then AX)
+            self.emit('    push dx')
+            self.emit('    push ax')
+            self._emit_expr(expr.right)
+            if rt.base != 'long':
+                self._emit_widen_to_long()
+            # right operand in DX:AX -> move to CX:BX
+            self.emit('    mov cx, dx')
+            self.emit('    mov bx, ax')
+            # restore left: pop AX then DX
+            self.emit('    pop ax')
+            self.emit('    pop dx')
+
+            arith32 = {'+': ('add', 'adc'), '-': ('sub', 'sbb')}
+            cmp_ops = {'==': 'e', '!=': 'ne', '<': 'l', '>': 'g', '<=': 'le', '>=': 'ge'}
+
+            if op in arith32:
+                lo_ins, hi_ins = arith32[op]
+                self.emit(f'    {lo_ins} ax, bx')
+                self.emit(f'    {hi_ins} dx, cx')
+            elif op == '*':
+                # 16x16->32 signed multiply (simplified: only lo words)
+                # AX = AX_lo (already in ax), BX = BX (lo of right)
+                self.emit('    imul bx')  # DX:AX = AX * BX signed 16x16->32
+            elif op in ('/', '%'):
+                # 32/16: dividend DX:AX, divisor BX (lo word of right)
+                # If BX is 0 this would trap, but that's C-standard UB
+                self.emit('    idiv bx')  # AX=quotient, DX=remainder
+                if op == '%':
+                    self.emit('    mov ax, dx')
+                    self.emit('    xor dx, dx')  # sign-extend quotient to DX:AX
+                else:
+                    self.emit('    xor dx, dx')
+            elif op == '<<':
+                # DX:AX << CL
+                self.emit('    mov cl, bl')   # count in CL
+                self.emit('    shld dx, ax, cl')
+                self.emit('    shl ax, cl')
+            elif op == '>>':
+                # DX:AX >> CL (arithmetic)
+                self.emit('    mov cl, bl')
+                self.emit('    shrd ax, dx, cl')
+                self.emit('    sar dx, cl')
+            elif op in cmp_ops:
+                # 32-bit signed comparison
+                lbl_t = self.label(); lbl_e = self.label()
+                lbl_hi_eq = self.label()
+                # compare high words
+                self.emit('    cmp dx, cx')
+                if op in ('==', '!='):
+                    # equal only if both hi and lo equal
+                    self.emit(f'    jne {lbl_hi_eq}')
+                    self.emit('    cmp ax, bx')
+                    self.emit(f'{lbl_hi_eq}:')
+                    self.emit(f'    j{cmp_ops[op]} {lbl_t}')
+                elif op in ('<', '<='):
+                    self.emit(f'    jl {lbl_t}')   # hi < cx_hi → true
+                    self.emit(f'    jg {lbl_e}')   # hi > cx_hi → false
+                    self.emit('    cmp ax, bx')    # hi equal → compare lo
+                    self.emit(f'    j{"b" if op == "<" else "be"} {lbl_t}')
+                elif op in ('>', '>='):
+                    self.emit(f'    jg {lbl_t}')   # hi > cx_hi → true
+                    self.emit(f'    jl {lbl_e}')   # hi < cx_hi → false
+                    self.emit('    cmp ax, bx')    # hi equal → compare lo
+                    self.emit(f'    j{"a" if op == ">" else "ae"} {lbl_t}')
+                self.emit(f'{lbl_e}:')
+                self.emit('    xor ax, ax')
+                self.emit(f'    jmp {lbl_e}_end')
+                self.emit(f'{lbl_t}:')
+                self.emit('    mov ax, 1')
+                self.emit(f'{lbl_e}_end:')
+                self.emit('    xor dx, dx')
+            else:
+                raise CodegenError(f"Long binary op '{op}' not supported")
+            return
+
+        # ── 16-bit operations ────────────────────────────────────────────────
         self._emit_expr(expr.left)
         self.emit('    push ax')
         self._emit_expr(expr.right)
@@ -500,7 +702,6 @@ class Codegen:
         cmp_ops = {'==': 'e', '!=': 'ne', '<': 'l', '>': 'g', '<=': 'le', '>=': 'ge'}
 
         if op == '+':
-            lt = self._expr_type(expr.left)
             if lt.is_ptr():
                 sz = self._ctype_sizeof(lt.deref())
                 if sz > 1:
@@ -514,7 +715,6 @@ class Codegen:
             else:
                 self.emit('    add ax, cx')
         elif op == '-':
-            lt = self._expr_type(expr.left)
             if lt.is_ptr():
                 sz = self._ctype_sizeof(lt.deref())
                 self.emit('    sub ax, cx')
@@ -576,6 +776,8 @@ class Codegen:
             lelse = self.label()
             lend = self.label()
             self._emit_expr(stmt.cond)
+            if self._is_long(stmt.cond):
+                self.emit('    or ax, dx')
             self.emit('    test ax, ax')
             self.emit(f'    jz {lelse}')
             self._emit_stmt(stmt.then, ret_label)
@@ -710,7 +912,14 @@ class Codegen:
                 self.emit('    rep movsb')
             else:
                 self._emit_expr(decl.init)
-                if typ.is_char():
+                if typ.base == 'long' and not typ.ptr_depth:
+                    # promote int init to long if needed
+                    init_type = self._expr_type(decl.init)
+                    if init_type.base != 'long':
+                        self._emit_widen_to_long()
+                    self.emit(f'    mov [bp{off:+d}], ax')
+                    self.emit(f'    mov [bp{off+2:+d}], dx')
+                elif typ.is_char():
                     self.emit(f'    mov [bp{off:+d}], al')
                 else:
                     self.emit(f'    mov [bp{off:+d}], ax')
@@ -727,7 +936,7 @@ class Codegen:
         # Params: bp+4 = first, bp+6 = second, ...
         offset = 4
         for p in func.params:
-            sz = 2  # all params passed as words on stack
+            sz = 4 if (p.type.base == 'long' and not p.type.ptr_depth) else 2
             self.locals[p.name] = (offset, p.type)
             offset += sz
 
@@ -787,11 +996,18 @@ class Codegen:
                     parts.append('0  ; non-constant')
             self.data.append(f'{name}: {directive} {", ".join(parts)}')
         elif isinstance(gv.init, IntLit):
-            val = gv.init.value & (0xFF if typ.is_char() else 0xFFFF)
-            directive = 'db' if sz == 1 else 'dw'
-            self.data.append(f'{name}: {directive} {val}')
+            if typ.base == 'long' and not typ.ptr_depth:
+                lo = gv.init.value & 0xFFFF
+                hi = (gv.init.value >> 16) & 0xFFFF
+                self.data.append(f'{name}: dw {lo}, {hi}')
+            else:
+                val = gv.init.value & (0xFF if typ.is_char() else 0xFFFF)
+                directive = 'db' if sz == 1 else 'dw'
+                self.data.append(f'{name}: {directive} {val}')
         elif gv.init is None:
-            if typ.array_sizes or (typ.base in ('struct', 'union') and not typ.ptr_depth):
+            if typ.base == 'long' and not typ.ptr_depth:
+                self.data.append(f'{name}: dd 0')
+            elif typ.array_sizes or (typ.base in ('struct', 'union') and not typ.ptr_depth):
                 self.data.append(f'{name}: times {sz} db 0')
             else:
                 directive = 'db' if sz == 1 else 'dw'

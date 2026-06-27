@@ -281,6 +281,10 @@ class Parser:
             base = 'char'; self.eat()
         elif self.match(TT.KW_VOID):
             base = 'void'; self.eat()
+        elif self.match(TT.KW_LONG):
+            base = 'long'; self.eat()
+            if self.match(TT.KW_INT):
+                self.eat()  # consume optional 'int' in 'long int'
         elif self.match(TT.KW_STRUCT, TT.KW_UNION):
             kind = self.eat().value  # 'struct' or 'union'
             struct_name = self.eat(TT.IDENT).value
@@ -423,7 +427,7 @@ class Parser:
 
         # Local variable declaration
         if self.match(TT.KW_INT, TT.KW_CHAR, TT.KW_VOID, TT.KW_UNSIGNED,
-                       TT.KW_CONST, TT.KW_STATIC):
+                       TT.KW_CONST, TT.KW_STATIC, TT.KW_LONG):
             return self._local_decl()
 
         if self.match(TT.KW_DO):
@@ -481,7 +485,7 @@ class Parser:
         self.eat(TT.LPAREN)
         init = None
         if not self.match(TT.SEMI):
-            if self.match(TT.KW_INT, TT.KW_CHAR, TT.KW_UNSIGNED):
+            if self.match(TT.KW_INT, TT.KW_CHAR, TT.KW_UNSIGNED, TT.KW_LONG):
                 typ = self._type()
                 name = self.eat(TT.IDENT).value
                 iv = None
