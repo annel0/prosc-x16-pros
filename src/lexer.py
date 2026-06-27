@@ -10,6 +10,9 @@ class TT(Enum):
     KW_IF = auto(); KW_ELSE = auto(); KW_WHILE = auto(); KW_FOR = auto()
     KW_RETURN = auto(); KW_BREAK = auto(); KW_CONTINUE = auto()
     KW_CONST = auto(); KW_STATIC = auto(); KW_EXTERN = auto()
+    KW_DO = auto(); KW_SWITCH = auto(); KW_CASE = auto(); KW_DEFAULT = auto()
+    KW_ENUM = auto(); KW_GOTO = auto()
+    KW_SIZEOF = auto(); KW_TYPEDEF = auto(); KW_STRUCT = auto(); KW_UNION = auto()
     PLUS = auto(); MINUS = auto(); STAR = auto(); SLASH = auto(); PERCENT = auto()
     AMP = auto(); PIPE = auto(); CARET = auto(); TILDE = auto(); BANG = auto()
     LT = auto(); GT = auto(); EQ = auto()
@@ -33,6 +36,10 @@ KEYWORDS = {
     'while': TT.KW_WHILE, 'for': TT.KW_FOR, 'return': TT.KW_RETURN,
     'break': TT.KW_BREAK, 'continue': TT.KW_CONTINUE,
     'const': TT.KW_CONST, 'static': TT.KW_STATIC, 'extern': TT.KW_EXTERN,
+    'do': TT.KW_DO, 'switch': TT.KW_SWITCH, 'case': TT.KW_CASE,
+    'default': TT.KW_DEFAULT, 'enum': TT.KW_ENUM, 'goto': TT.KW_GOTO,
+    'sizeof': TT.KW_SIZEOF, 'typedef': TT.KW_TYPEDEF,
+    'struct': TT.KW_STRUCT, 'union': TT.KW_UNION,
 }
 
 

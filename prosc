@@ -24,6 +24,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(__file__))
 
 from src.lexer import tokenize, LexError
+from src.preprocessor import preprocess
 from src.parser import Parser, ParseError
 from src.codegen import Codegen, CodegenError
 
@@ -50,6 +51,9 @@ def compile_file(src_path: str, out_path: str, *,
     lines = [l for l in src.splitlines()
              if not l.strip().startswith('#include')]
     src = '\n'.join(lines)
+
+    # ── Preprocess ────────────────────────────────────────────
+    src = preprocess(src)
 
     # ── Lex ──────────────────────────────────────────────────────
     try:

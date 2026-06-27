@@ -21,6 +21,9 @@ class Codegen:
         self.locals: dict[str, tuple[int, CType]] = {}  # name -> (bp_offset, type)
         self.local_size = 0
 
+        # Struct definitions: name -> list of (field_name, CType)
+        self.struct_defs: dict[str, list] = {}
+
         # Loop context stack: (continue_label, break_label)
         self._loops: list[tuple[str, str]] = []
 
@@ -44,6 +47,52 @@ class Codegen:
             self.data.append(f'{lbl}: db {byte_str}')
         return self._strings[raw]
 
+    def _struct_sizeof(self, name: str) -> int:
+        """Return packed size of a struct (sum of all field sizes)."""
+        fields = self.struct_defs.get(name)
+        if fields is None:
+            raise CodegenError(f"Unknown struct: {name}")
+        total = 0
+        for fname, ftyp in fields:
+            if ftyp.base in ('struct', 'union') and not ftyp.ptr_depth:
+                total += self._struct_sizeof(ftyp.struct_name)
+            else:
+                sz = ftyp.sizeof()
+                if sz == 0:
+                    sz = self._struct_sizeof(ftyp.struct_name)
+                total += sz
+        return total
+
+    def _field_offset(self, struct_name: str, field_name: str) -> tuple[int, CType]:
+        """Return (byte_offset, field_type) for field in struct."""
+        fields = self.struct_defs.get(struct_name)
+        if fields is None:
+            raise CodegenError(f"Unknown struct: {struct_name}")
+        offset = 0
+        for fname, ftyp in fields:
+            if fname == field_name:
+                return offset, ftyp
+            if ftyp.base in ('struct', 'union') and not ftyp.ptr_depth:
+                offset += self._struct_sizeof(ftyp.struct_name)
+            else:
+                sz = ftyp.sizeof()
+                if sz == 0:
+                    sz = self._struct_sizeof(ftyp.struct_name)
+                offset += sz
+        raise CodegenError(f"Unknown field '{field_name}' in struct '{struct_name}'")
+
+    def _ctype_sizeof(self, typ: CType) -> int:
+        """sizeof that resolves struct types via struct_defs."""
+        if typ.array_sizes:
+            inner = CType(typ.base, typ.unsigned, typ.ptr_depth,
+                          typ.array_sizes[1:], typ.struct_name)
+            return typ.array_sizes[0] * self._ctype_sizeof(inner)
+        if typ.ptr_depth > 0:
+            return 2
+        if typ.base in ('struct', 'union'):
+            return self._struct_sizeof(typ.struct_name)
+        return 1 if typ.base == 'char' else 2
+
     def _sym_type(self, name: str) -> CType:
         if name in self.locals:
             return self.locals[name][1]
@@ -66,23 +115,45 @@ class Codegen:
             return t.deref()
         if isinstance(expr, AddrOf):
             t = self._expr_type(expr.expr)
-            return CType(t.base, t.unsigned, t.ptr_depth + 1)
+            return CType(t.base, t.unsigned, t.ptr_depth + 1,
+                         list(t.array_sizes), t.struct_name)
         if isinstance(expr, Index):
             t = self._expr_type(expr.array)
             return t.deref()
         if isinstance(expr, Cast):
             return expr.type
         if isinstance(expr, Call):
+            # Check if it's a function pointer variable call
+            if expr.name in self.locals:
+                _, typ = self.locals[expr.name]
+                if typ.is_fnptr and typ.fn_ret:
+                    return typ.fn_ret
+            if expr.name in self.globals:
+                typ = self.globals[expr.name].type
+                if typ.is_fnptr and typ.fn_ret:
+                    return typ.fn_ret
             f = self.funcs.get(expr.name)
             return f.ret_type if f else CType('int')
+        if isinstance(expr, IndirectCall):
+            pt = self._expr_type(expr.ptr_expr)
+            if pt.is_fnptr and pt.fn_ret:
+                return pt.fn_ret
+            return CType('int')
         if isinstance(expr, BinOp):
             if expr.op in ('==','!=','<','>','<=','>=','&&','||'):
                 return CType('int')
             return self._expr_type(expr.left)
+        if isinstance(expr, FieldAccess):
+            obj_type = self._expr_type(expr.obj)
+            struct_name = obj_type.struct_name
+            _, ftyp = self._field_offset(struct_name, expr.field)
+            return ftyp
+        if isinstance(expr, SizeofExpr):
+            return CType('int')
         return CType('int')
 
     def _sizeof_expr(self, expr) -> int:
-        return self._expr_type(expr).sizeof()
+        return self._ctype_sizeof(self._expr_type(expr))
 
     # ── Load address of lvalue into BX ───────────────────────────────────
 
@@ -105,7 +176,7 @@ class Codegen:
             self._emit_expr(expr.idx)
             # scale by element size
             t = self._expr_type(expr.array)
-            esz = t.deref().sizeof()
+            esz = self._ctype_sizeof(t.deref())
             if esz == 2:
                 self.emit('    shl ax, 1')
             elif esz > 2:
@@ -113,6 +184,14 @@ class Codegen:
                 self.emit('    mul cx')
             self.emit('    pop bx')
             self.emit('    add bx, ax')
+        elif isinstance(expr, FieldAccess):
+            # Get base address of obj
+            self._lvalue_addr(expr.obj)
+            obj_type = self._expr_type(expr.obj)
+            struct_name = obj_type.struct_name
+            offset, _ = self._field_offset(struct_name, expr.field)
+            if offset != 0:
+                self.emit(f'    add bx, {offset}')
         else:
             raise CodegenError(f"Not an lvalue: {type(expr).__name__}")
 
@@ -133,6 +212,9 @@ class Codegen:
                 if typ.is_char() and not typ.array_sizes:
                     self.emit(f'    xor ah, ah')
                     self.emit(f'    mov al, [bp{off:+d}]')
+                elif typ.array_sizes or (typ.base in ('struct', 'union') and not typ.ptr_depth):
+                    # array or struct: load address (decay)
+                    self.emit(f'    lea ax, [bp{off:+d}]')
                 else:
                     self.emit(f'    mov ax, [bp{off:+d}]')
             elif name in self.globals:
@@ -142,16 +224,14 @@ class Codegen:
                 elif gv.type.is_char():
                     self.emit(f'    xor ah, ah')
                     self.emit(f'    mov al, [_{name}]')
+                elif gv.type.base in ('struct', 'union') and not gv.type.ptr_depth:
+                    self.emit(f'    mov ax, _{name}')   # struct address
                 else:
                     self.emit(f'    mov ax, [_{name}]')
             elif name in self.funcs:
                 self.emit(f'    mov ax, _{name}')
             else:
                 raise CodegenError(f"Unknown identifier: {name}")
-
-        elif isinstance(expr, StrLit):
-            lbl = self.str_label(expr.raw)
-            self.emit(f'    mov ax, {lbl}')
 
         elif isinstance(expr, AddrOf):
             self._lvalue_addr(expr.expr)
@@ -206,15 +286,73 @@ class Codegen:
             self._emit_expr(expr.else_)
             self.emit(f'{lend}:')
 
+        elif isinstance(expr, SizeofExpr):
+            operand = expr.operand
+            if isinstance(operand, CType):
+                sz = self._ctype_sizeof(operand)
+            else:
+                sz = self._sizeof_expr(operand)
+            self.emit(f'    mov ax, {sz}')
+
+        elif isinstance(expr, FieldAccess):
+            self._lvalue_addr(expr)
+            ftyp = self._expr_type(expr)
+            if ftyp.is_char():
+                self.emit('    xor ah, ah')
+                self.emit('    mov al, [bx]')
+            else:
+                self.emit('    mov ax, [bx]')
+
+        elif isinstance(expr, IndirectCall):
+            self._emit_indirect_call(expr)
+
+        elif isinstance(expr, InitList):
+            raise CodegenError("InitList used in expression context (only valid as initializer)")
+
         else:
             raise CodegenError(f"Unknown expr type: {type(expr).__name__}")
 
     def _emit_call(self, expr: Call):
+        # Check if this name refers to a function-pointer variable
+        fnptr_type = None
+        if expr.name in self.locals:
+            _, typ = self.locals[expr.name]
+            if typ.is_fnptr:
+                fnptr_type = typ
+        elif expr.name in self.globals:
+            typ = self.globals[expr.name].type
+            if typ.is_fnptr:
+                fnptr_type = typ
+
         # Push args right-to-left
         for arg in reversed(expr.args):
             self._emit_expr(arg)
             self.emit('    push ax')
-        self.emit(f'    call _{expr.name}')
+
+        if fnptr_type is not None:
+            # Indirect call via function pointer variable
+            if expr.name in self.locals:
+                off, _ = self.locals[expr.name]
+                self.emit(f'    mov bx, [bp{off:+d}]')
+            else:
+                self.emit(f'    mov bx, [_{expr.name}]')
+            self.emit('    call bx')
+        else:
+            self.emit(f'    call _{expr.name}')
+
+        if expr.args:
+            self.emit(f'    add sp, {len(expr.args) * 2}')
+
+    def _emit_indirect_call(self, expr: IndirectCall):
+        """Emit code for (*fp)(args) or expr(args) indirect call."""
+        # Push args right-to-left
+        for arg in reversed(expr.args):
+            self._emit_expr(arg)
+            self.emit('    push ax')
+        # Evaluate ptr_expr -> AX, then call via BX
+        self._emit_expr(expr.ptr_expr)
+        self.emit('    mov bx, ax')
+        self.emit('    call bx')
         if expr.args:
             self.emit(f'    add sp, {len(expr.args) * 2}')
 
@@ -364,7 +502,7 @@ class Codegen:
         if op == '+':
             lt = self._expr_type(expr.left)
             if lt.is_ptr():
-                sz = lt.deref().sizeof()
+                sz = self._ctype_sizeof(lt.deref())
                 if sz > 1:
                     self.emit(f'    mov bx, {sz}')
                     self.emit('    push ax')
@@ -378,7 +516,7 @@ class Codegen:
         elif op == '-':
             lt = self._expr_type(expr.left)
             if lt.is_ptr():
-                sz = lt.deref().sizeof()
+                sz = self._ctype_sizeof(lt.deref())
                 self.emit('    sub ax, cx')
                 if sz > 1:
                     self.emit(f'    mov cx, {sz}')
@@ -490,17 +628,80 @@ class Codegen:
                 raise CodegenError("continue outside loop")
             self.emit(f'    jmp {self._loops[-1][0]}')
 
+        elif isinstance(stmt, DoWhileStmt):
+            lloop = self.label()
+            lcont = self.label()
+            lend  = self.label()
+            self._loops.append((lcont, lend))
+            self.emit(f'{lloop}:')
+            self._emit_stmt(stmt.body, ret_label)
+            self.emit(f'{lcont}:')
+            self._emit_expr(stmt.cond)
+            self.emit('    test ax, ax')
+            self.emit(f'    jnz {lloop}')
+            self.emit(f'{lend}:')
+            self._loops.pop()
+
+        elif isinstance(stmt, SwitchStmt):
+            lend = self.label()
+            self._loops.append((lend, lend))   # break → lend
+            self._emit_expr(stmt.expr)
+            self.emit('    mov cx, ax')         # cx = switch value
+            # Emit comparison jumps
+            case_labels = []
+            default_label = None
+            for (clause, _) in stmt.cases:
+                lbl = self.label()
+                case_labels.append(lbl)
+                if clause.value is None:
+                    default_label = lbl
+                else:
+                    self._emit_expr(clause.value)
+                    self.emit('    cmp cx, ax')
+                    self.emit(f'    je {lbl}')
+            if default_label:
+                self.emit(f'    jmp {default_label}')
+            else:
+                self.emit(f'    jmp {lend}')
+            # Emit case bodies
+            for i, (clause, stmts) in enumerate(stmt.cases):
+                self.emit(f'{case_labels[i]}:')
+                for s in stmts:
+                    self._emit_stmt(s, ret_label)
+            self.emit(f'{lend}:')
+            self._loops.pop()
+
+        elif isinstance(stmt, GotoStmt):
+            self.emit(f'    jmp __UL_{stmt.label}')
+
+        elif isinstance(stmt, LabelStmt):
+            self.emit(f'__UL_{stmt.label}:')
+            self._emit_stmt(stmt.stmt, ret_label)
+
         else:
             raise CodegenError(f"Unknown stmt: {type(stmt).__name__}")
 
     def _alloc_local(self, decl: VarDecl):
-        sz = decl.type.sizeof()
+        typ = decl.type
+        sz = self._ctype_sizeof(typ)
         sz = (sz + 1) & ~1  # align to 2
         self.local_size += sz
         off = -self.local_size
-        self.locals[decl.name] = (off, decl.type)
+        self.locals[decl.name] = (off, typ)
         if decl.init is not None:
-            if isinstance(decl.init, str) and decl.type.array_sizes:
+            if isinstance(decl.init, InitList):
+                # Array initializer: store each element
+                is_char = typ.base == 'char' and typ.ptr_depth == 0
+                esz = 1 if is_char else 2
+                base_off = off
+                for i, item in enumerate(decl.init.items):
+                    elem_off = base_off + i * esz
+                    self._emit_expr(item)
+                    if is_char:
+                        self.emit(f'    mov [bp{elem_off:+d}], al')
+                    else:
+                        self.emit(f'    mov [bp{elem_off:+d}], ax')
+            elif isinstance(decl.init, str) and typ.array_sizes:
                 # string init for char array
                 lbl = self.str_label(decl.init)
                 self.emit(f'    lea di, [bp{off:+d}]')
@@ -509,7 +710,7 @@ class Codegen:
                 self.emit('    rep movsb')
             else:
                 self._emit_expr(decl.init)
-                if decl.type.is_char():
+                if typ.is_char():
                     self.emit(f'    mov [bp{off:+d}], al')
                 else:
                     self.emit(f'    mov [bp{off:+d}], ax')
@@ -562,7 +763,7 @@ class Codegen:
         if gv.is_extern:
             return
         typ = gv.type
-        sz = typ.sizeof()
+        sz = self._ctype_sizeof(typ)
         name = f'_{gv.name}'
 
         if isinstance(gv.init, str):
@@ -570,12 +771,27 @@ class Codegen:
             bs = _unescape(gv.init)
             byte_str = ', '.join(str(b) for b in bs) + ', 0'
             self.data.append(f'{name}: db {byte_str}')
+        elif isinstance(gv.init, InitList):
+            # Array initializer {1, 2, 3}
+            is_char = typ.base == 'char' and typ.ptr_depth == 0
+            directive = 'db' if is_char else 'dw'
+            parts = []
+            for item in gv.init.items:
+                if isinstance(item, IntLit):
+                    mask = 0xFF if is_char else 0xFFFF
+                    parts.append(str(item.value & mask))
+                elif isinstance(item, UnaryOp) and item.op == '-' and isinstance(item.expr, IntLit):
+                    val = (-item.expr.value) & (0xFF if is_char else 0xFFFF)
+                    parts.append(str(val))
+                else:
+                    parts.append('0  ; non-constant')
+            self.data.append(f'{name}: {directive} {", ".join(parts)}')
         elif isinstance(gv.init, IntLit):
             val = gv.init.value & (0xFF if typ.is_char() else 0xFFFF)
             directive = 'db' if sz == 1 else 'dw'
             self.data.append(f'{name}: {directive} {val}')
         elif gv.init is None:
-            if typ.array_sizes:
+            if typ.array_sizes or (typ.base in ('struct', 'union') and not typ.ptr_depth):
                 self.data.append(f'{name}: times {sz} db 0')
             else:
                 directive = 'db' if sz == 1 else 'dw'
@@ -587,6 +803,11 @@ class Codegen:
     # ── Main entry ───────────────────────────────────────────────────────
 
     def generate(self, runtime_path: str) -> str:
+        # First pass: collect struct definitions from parser (via program metadata)
+        # Program decls may include struct defs attached as attributes
+        if hasattr(self.program, 'struct_defs'):
+            self.struct_defs.update(self.program.struct_defs)
+
         # First pass: register all declarations
         for decl in self.program.decls:
             if isinstance(decl, GlobalVar):
