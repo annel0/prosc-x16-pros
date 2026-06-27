@@ -10,6 +10,11 @@ class Parser:
     def __init__(self, tokens: list[Token]):
         self.tokens = tokens
         self.pos = 0
+        self.typedefs: dict[str, CType] = {}
+        # struct_defs: name -> list of (field_name, CType)
+        self.struct_defs: dict[str, list] = {}
+        self.struct_kinds: dict[str, str] = {}
+        self.enum_consts: dict[str, int] = {}
 
     def peek(self) -> Token:
         return self.tokens[self.pos]
@@ -33,10 +38,68 @@ class Parser:
     def parse(self) -> Program:
         decls = []
         while not self.match(TT.EOF):
-            decls.extend(self._top_decl())
-        return Program(decls)
+            result = self._top_decl()
+            if result is not None:
+                decls.extend(result)
+        prog = Program(decls)
+        prog.struct_defs = self.struct_defs
+        prog.struct_kinds = self.struct_kinds
+        return prog
 
     def _top_decl(self) -> list:
+        # enum
+        if self.match(TT.KW_ENUM):
+            return self._enum_decl()
+
+        # typedef
+        if self.match(TT.KW_TYPEDEF):
+            self.eat()
+            # typedef struct { ... } Name;
+            if self.match(TT.KW_STRUCT, TT.KW_UNION):
+                kind = self.eat().value  # 'struct' or 'union'
+                struct_name = None
+                if self.match(TT.IDENT):
+                    struct_name = self.eat().value
+                if self.match(TT.LBRACE):
+                    fields = self._parse_struct_body()
+                    # Use alias as struct name if no tag given
+                    alias = self.eat(TT.IDENT).value
+                    name = struct_name if struct_name else alias
+                    self.struct_defs[name] = fields
+                    self.struct_kinds[name] = kind
+                    self.typedefs[alias] = CType(base=kind, struct_name=name)
+                    self.eat(TT.SEMI)
+                    return []
+                else:
+                    # typedef struct Foo Bar;
+                    alias = self.eat(TT.IDENT).value
+                    sname = struct_name if struct_name else alias
+                    self.typedefs[alias] = CType(base=kind, struct_name=sname)
+                    self.eat(TT.SEMI)
+                    return []
+            else:
+                typ = self._type()
+                if self.match(TT.LPAREN):
+                    # typedef int (*BinaryOp)(int, int);
+                    self.eat(TT.LPAREN)
+                    self.eat(TT.STAR)
+                    alias = self.eat(TT.IDENT).value
+                    self.eat(TT.RPAREN)
+                    self.eat(TT.LPAREN)
+                    fn_params = self._fnptr_param_types()
+                    self.eat(TT.RPAREN)
+                    self.typedefs[alias] = CType(
+                        'int', is_fnptr=True, fn_ret=typ, fn_params=fn_params)
+                else:
+                    alias = self.eat(TT.IDENT).value
+                    self.typedefs[alias] = typ
+                self.eat(TT.SEMI)
+                return []
+
+        # struct/union declaration at top level
+        if self.match(TT.KW_STRUCT, TT.KW_UNION):
+            return self._top_struct_decl()
+
         is_extern = False
         if self.match(TT.KW_EXTERN):
             self.eat(); is_extern = True
@@ -44,6 +107,31 @@ class Parser:
         is_static = False
         if self.match(TT.KW_STATIC):
             self.eat(); is_static = True
+
+        # Try function pointer global declaration: ret_type (*name)(params);
+        saved_pos = self.pos
+        try:
+            ret_type = self._type()
+            if not self.match(TT.LPAREN):
+                raise ParseError("not a fnptr")
+            self.eat()
+            if self.match(TT.STAR):
+                self.eat()
+                fp_name = self.eat(TT.IDENT).value
+                self.eat(TT.RPAREN)
+                self.eat(TT.LPAREN)
+                fn_params = self._fnptr_param_types()
+                self.eat(TT.RPAREN)
+                fnptr_type = CType('int', is_fnptr=True, fn_ret=ret_type, fn_params=fn_params)
+                fp_init = None
+                if self.match(TT.EQ):
+                    self.eat(); fp_init = self._expr()
+                self.eat(TT.SEMI)
+                return [GlobalVar(fnptr_type, fp_name, fp_init, is_extern)]
+            else:
+                raise ParseError("not a fnptr")
+        except ParseError:
+            self.pos = saved_pos
 
         typ = self._type()
         name = self.eat(TT.IDENT).value
@@ -59,7 +147,7 @@ class Parser:
                 array_sizes.append(self._const_int())
                 self.eat(TT.RBRACKET)
         if array_sizes:
-            typ = CType(typ.base, typ.unsigned, typ.ptr_depth, array_sizes)
+            typ = CType(typ.base, typ.unsigned, typ.ptr_depth, array_sizes, typ.struct_name)
 
         # Function declaration
         if self.match(TT.LPAREN):
@@ -78,6 +166,11 @@ class Parser:
         if self.match(TT.EQ):
             self.eat()
             init = self._init_value(typ)
+        # Auto-size: int arr[] = {1,2,3} -> array_sizes[0] = 3
+        if isinstance(init, InitList) and typ.array_sizes and typ.array_sizes[0] == 0:
+            typ = CType(typ.base, typ.unsigned, typ.ptr_depth,
+                        [len(init.items)] + list(typ.array_sizes[1:]),
+                        getattr(typ, 'struct_name', ''))
         result.append(GlobalVar(typ, name, init, is_extern))
 
         while self.match(TT.COMMA):
@@ -92,7 +185,109 @@ class Parser:
         self.eat(TT.SEMI)
         return result
 
+    def _top_struct_decl(self) -> list:
+        """Parse a top-level struct/union definition or variable declaration."""
+        kind = self.eat().value  # 'struct' or 'union'
+        struct_name = None
+        if self.match(TT.IDENT):
+            struct_name = self.eat().value
+
+        if self.match(TT.LBRACE):
+            fields = self._parse_struct_body()
+            if struct_name:
+                self.struct_defs[struct_name] = fields
+                self.struct_kinds[struct_name] = kind
+
+            # Could be followed by variable name(s) or just semicolon
+            if self.match(TT.SEMI):
+                self.eat()
+                return []
+
+        # One or more variables, optionally initialized.
+        base_type = CType(base=kind, struct_name=struct_name or '')
+        result = []
+        while True:
+            var_name = self.eat(TT.IDENT).value
+            array_sizes = []
+            while self.match(TT.LBRACKET):
+                self.eat()
+                if self.match(TT.RBRACKET):
+                    array_sizes.append(0)
+                else:
+                    array_sizes.append(self._const_int())
+                self.eat(TT.RBRACKET)
+            typ = base_type
+            if array_sizes:
+                typ = CType(base_type.base, base_type.unsigned, base_type.ptr_depth,
+                            array_sizes, base_type.struct_name)
+            init = None
+            if self.match(TT.EQ):
+                self.eat()
+                init = self._init_value(typ)
+            if isinstance(init, InitList) and typ.array_sizes and typ.array_sizes[0] == 0:
+                typ = CType(typ.base, typ.unsigned, typ.ptr_depth,
+                            [len(init.items)] + list(typ.array_sizes[1:]),
+                            typ.struct_name)
+            result.append(GlobalVar(typ, var_name, init, False))
+            if not self.match(TT.COMMA):
+                break
+            self.eat()
+        self.eat(TT.SEMI)
+        return result
+
+    def _parse_struct_body(self) -> list:
+        """Parse { field; field; } and return list of (name, CType)."""
+        self.eat(TT.LBRACE)
+        fields = []
+        while not self.match(TT.RBRACE) and not self.match(TT.EOF):
+            ftyp = self._type()
+            fname = self.eat(TT.IDENT).value
+            # optional array
+            array_sizes = []
+            while self.match(TT.LBRACKET):
+                self.eat()
+                if self.match(TT.RBRACKET):
+                    array_sizes.append(0); self.eat()
+                else:
+                    array_sizes.append(self._const_int()); self.eat(TT.RBRACKET)
+            if array_sizes:
+                ftyp = CType(ftyp.base, ftyp.unsigned, ftyp.ptr_depth, array_sizes, ftyp.struct_name)
+            fields.append((fname, ftyp))
+            self.eat(TT.SEMI)
+        self.eat(TT.RBRACE)
+        return fields
+
+    def _enum_decl(self) -> list:
+        self.eat(TT.KW_ENUM)
+        if self.match(TT.IDENT):
+            self.eat()   # optional tag name
+        self.eat(TT.LBRACE)
+        counter = 0
+        while not self.match(TT.RBRACE):
+            name = self.eat(TT.IDENT).value
+            if self.match(TT.EQ):
+                self.eat()
+                counter = self._const_int()
+            self.enum_consts[name] = counter
+            counter += 1
+            if self.match(TT.COMMA):
+                self.eat()
+        self.eat(TT.RBRACE)
+        if self.match(TT.IDENT):
+            self.eat()   # optional typedef alias
+        self.eat(TT.SEMI)
+        return []
+
     def _init_value(self, typ: CType):
+        if self.match(TT.LBRACE):
+            self.eat(TT.LBRACE)
+            items = []
+            while not self.match(TT.RBRACE) and not self.match(TT.EOF):
+                items.append(self._init_value(typ))
+                if self.match(TT.COMMA):
+                    self.eat()
+            self.eat(TT.RBRACE)
+            return InitList(items)
         if self.match(TT.STR_LIT):
             return self.eat().value
         return self._expr()
@@ -116,8 +311,30 @@ class Parser:
             base = 'char'; self.eat()
         elif self.match(TT.KW_VOID):
             base = 'void'; self.eat()
+        elif self.match(TT.KW_LONG):
+            base = 'long'; self.eat()
+            if self.match(TT.KW_INT):
+                self.eat()  # consume optional 'int' in 'long int'
+        elif self.match(TT.KW_STRUCT, TT.KW_UNION):
+            kind = self.eat().value  # 'struct' or 'union'
+            struct_name = self.eat(TT.IDENT).value
+            ptr_depth = 0
+            while self.match(TT.STAR):
+                self.eat(); ptr_depth += 1
+            return CType(base=kind, ptr_depth=ptr_depth, struct_name=struct_name)
         else:
             tok = self.peek()
+            # typedef alias?
+            if tok.type == TT.IDENT and tok.value in self.typedefs:
+                self.eat()
+                resolved = self.typedefs[tok.value]
+                ptr_depth = resolved.ptr_depth
+                while self.match(TT.STAR):
+                    self.eat(); ptr_depth += 1
+                return CType(resolved.base, resolved.unsigned, ptr_depth,
+                             list(resolved.array_sizes), resolved.struct_name,
+                             resolved.is_fnptr, resolved.fn_ret,
+                             list(resolved.fn_params or []))
             raise ParseError(f"Line {tok.line}: expected type, got {tok.value!r}")
 
         ptr_depth = 0
@@ -139,6 +356,29 @@ class Parser:
         return params
 
     def _param(self) -> Param:
+        # Try function pointer param: ret_type (*name)(params)
+        saved = self.pos
+        try:
+            ret_type = self._type()
+            if not self.match(TT.LPAREN):
+                raise ParseError("not a fnptr")
+            self.eat()
+            if self.match(TT.STAR):
+                self.eat()
+                pname = ''
+                if self.match(TT.IDENT):
+                    pname = self.eat().value
+                self.eat(TT.RPAREN)
+                self.eat(TT.LPAREN)
+                fn_params = self._fnptr_param_types()
+                self.eat(TT.RPAREN)
+                fnptr_type = CType('int', is_fnptr=True, fn_ret=ret_type, fn_params=fn_params)
+                return Param(fnptr_type, pname)
+            else:
+                raise ParseError("not a fnptr")
+        except ParseError:
+            self.pos = saved
+
         typ = self._type()
         name = ''
         if self.match(TT.IDENT):
@@ -149,8 +389,27 @@ class Parser:
             if not self.match(TT.RBRACKET):
                 self._const_int()
             self.eat(TT.RBRACKET)
-            typ = CType(typ.base, typ.unsigned, typ.ptr_depth + 1)
+            typ = CType(typ.base, typ.unsigned, typ.ptr_depth + 1,
+                        [], typ.struct_name)
         return Param(typ, name)
+
+    def _fnptr_param_types(self) -> list:
+        """Parse only types (no names required) inside fnptr parameter list."""
+        types = []
+        if self.match(TT.RPAREN):
+            return types
+        if self.match(TT.KW_VOID) and self.peek2().type == TT.RPAREN:
+            self.eat()
+            return types
+        types.append(self._type())
+        if self.match(TT.IDENT):
+            self.eat()
+        while self.match(TT.COMMA):
+            self.eat()
+            types.append(self._type())
+            if self.match(TT.IDENT):
+                self.eat()
+        return types
 
     # ── Statements ─────────────────────────────────────────────────────────
 
@@ -200,7 +459,41 @@ class Parser:
 
         # Local variable declaration
         if self.match(TT.KW_INT, TT.KW_CHAR, TT.KW_VOID, TT.KW_UNSIGNED,
-                       TT.KW_CONST, TT.KW_STATIC):
+                       TT.KW_CONST, TT.KW_STATIC, TT.KW_LONG):
+            return self._local_decl()
+
+        if self.match(TT.KW_DO):
+            self.eat()
+            body = self._stmt()
+            self.eat(TT.KW_WHILE)
+            self.eat(TT.LPAREN)
+            cond = self._expr()
+            self.eat(TT.RPAREN)
+            self.eat(TT.SEMI)
+            return DoWhileStmt(body, cond)
+
+        if self.match(TT.KW_SWITCH):
+            return self._switch()
+
+        if self.match(TT.KW_GOTO):
+            self.eat()
+            name = self.eat(TT.IDENT).value
+            self.eat(TT.SEMI)
+            return GotoStmt(name)
+
+        # Label detection: IDENT followed by COLON (not typedef, not local var)
+        if self.match(TT.IDENT) and self.peek2().type == TT.COLON and tok.value not in self.typedefs:
+            name = self.eat(TT.IDENT).value
+            self.eat(TT.COLON)
+            s = self._stmt()
+            return LabelStmt(name, s)
+
+        # struct/union local variable
+        if self.match(TT.KW_STRUCT, TT.KW_UNION):
+            return self._local_decl()
+
+        # typedef alias as local variable type
+        if self.match(TT.IDENT) and tok.value in self.typedefs:
             return self._local_decl()
 
         expr = self._expr()
@@ -224,7 +517,7 @@ class Parser:
         self.eat(TT.LPAREN)
         init = None
         if not self.match(TT.SEMI):
-            if self.match(TT.KW_INT, TT.KW_CHAR, TT.KW_UNSIGNED):
+            if self.match(TT.KW_INT, TT.KW_CHAR, TT.KW_UNSIGNED, TT.KW_LONG):
                 typ = self._type()
                 name = self.eat(TT.IDENT).value
                 iv = None
@@ -241,11 +534,65 @@ class Parser:
         body = self._stmt()
         return ForStmt(init, cond, step, body)
 
+    def _switch(self):
+        self.eat(TT.KW_SWITCH)
+        self.eat(TT.LPAREN)
+        expr = self._expr()
+        self.eat(TT.RPAREN)
+        self.eat(TT.LBRACE)
+        cases = []
+        while not self.match(TT.RBRACE) and not self.match(TT.EOF):
+            if self.match(TT.KW_CASE):
+                self.eat()
+                val = self._expr()
+                self.eat(TT.COLON)
+                stmts = []
+                while not self.match(TT.KW_CASE, TT.KW_DEFAULT, TT.RBRACE, TT.EOF):
+                    stmts.append(self._stmt())
+                cases.append((CaseClause(val), stmts))
+            elif self.match(TT.KW_DEFAULT):
+                self.eat()
+                self.eat(TT.COLON)
+                stmts = []
+                while not self.match(TT.KW_CASE, TT.KW_DEFAULT, TT.RBRACE, TT.EOF):
+                    stmts.append(self._stmt())
+                cases.append((CaseClause(None), stmts))
+            else:
+                break
+        self.eat(TT.RBRACE)
+        return SwitchStmt(expr, cases)
+
     def _local_decl(self):
         if self.match(TT.KW_STATIC):
             self.eat()
         if self.match(TT.KW_CONST):
             self.eat()
+
+        # Try function pointer local: ret_type (*name)(params) [= init];
+        saved_pos = self.pos
+        try:
+            ret_type = self._type()
+            if not self.match(TT.LPAREN):
+                raise ParseError("not a fnptr")
+            self.eat()
+            if self.match(TT.STAR):
+                self.eat()
+                fp_name = self.eat(TT.IDENT).value
+                self.eat(TT.RPAREN)
+                self.eat(TT.LPAREN)
+                fn_params = self._fnptr_param_types()
+                self.eat(TT.RPAREN)
+                fnptr_type = CType('int', is_fnptr=True, fn_ret=ret_type, fn_params=fn_params)
+                fp_init = None
+                if self.match(TT.EQ):
+                    self.eat(); fp_init = self._expr()
+                self.eat(TT.SEMI)
+                return VarDecl(fnptr_type, fp_name, fp_init)
+            else:
+                raise ParseError("not a fnptr")
+        except ParseError:
+            self.pos = saved_pos
+
         typ = self._type()
         stmts = []
         name = self.eat(TT.IDENT).value
@@ -258,10 +605,15 @@ class Parser:
             else:
                 array_sizes.append(self._const_int()); self.eat(TT.RBRACKET)
         if array_sizes:
-            typ = CType(typ.base, typ.unsigned, typ.ptr_depth, array_sizes)
+            typ = CType(typ.base, typ.unsigned, typ.ptr_depth, array_sizes, typ.struct_name)
         init = None
         if self.match(TT.EQ):
             self.eat(); init = self._init_value(typ)
+        # Auto-size: char msg[] = {'H','i',0}
+        if isinstance(init, InitList) and typ.array_sizes and typ.array_sizes[0] == 0:
+            typ = CType(typ.base, typ.unsigned, typ.ptr_depth,
+                        [len(init.items)] + list(typ.array_sizes[1:]),
+                        getattr(typ, 'struct_name', ''))
         stmts.append(VarDecl(typ, name, init))
         while self.match(TT.COMMA):
             self.eat()
@@ -385,6 +737,8 @@ class Parser:
         return self._unary()
 
     def _unary(self):
+        if self.match(TT.KW_SIZEOF):
+            return self._sizeof()
         if self.match(TT.BANG):
             self.eat(); return UnaryOp('!', self._cast())
         if self.match(TT.TILDE):
@@ -403,6 +757,25 @@ class Parser:
             self.eat(); return UnaryOp('--', self._unary())
         return self._postfix()
 
+    def _sizeof(self):
+        self.eat(TT.KW_SIZEOF)
+        if self.match(TT.LPAREN):
+            saved = self.pos
+            try:
+                self.eat()  # consume '('
+                typ = self._type()
+                self.eat(TT.RPAREN)
+                return SizeofExpr(typ)
+            except ParseError:
+                self.pos = saved
+                self.eat(TT.LPAREN)
+                expr = self._expr()
+                self.eat(TT.RPAREN)
+                return SizeofExpr(expr)
+        else:
+            expr = self._unary()
+            return SizeofExpr(expr)
+
     def _postfix(self):
         expr = self._primary()
         while True:
@@ -413,9 +786,22 @@ class Parser:
                 self.eat(); expr = UnaryOp('++', expr, prefix=False)
             elif self.match(TT.MINUSMINUS):
                 self.eat(); expr = UnaryOp('--', expr, prefix=False)
+            elif self.match(TT.DOT):
+                self.eat(); field = self.eat(TT.IDENT).value
+                expr = FieldAccess(expr, field)
             elif self.match(TT.ARROW):
                 self.eat(); field = self.eat(TT.IDENT).value
-                expr = Deref(BinOp('+', expr, IntLit(0)))  # simplified
+                expr = FieldAccess(Deref(expr), field)
+            elif self.match(TT.LPAREN):
+                # indirect call: expr(args) — fnptr variable or (*fp)(args)
+                self.eat()
+                args = []
+                if not self.match(TT.RPAREN):
+                    args.append(self._expr())
+                    while self.match(TT.COMMA):
+                        self.eat(); args.append(self._expr())
+                self.eat(TT.RPAREN)
+                expr = IndirectCall(expr, args)
             else:
                 break
         return expr
@@ -434,6 +820,8 @@ class Parser:
 
         if tok.type == TT.IDENT:
             name = self.eat().value
+            if name in self.enum_consts:
+                return IntLit(self.enum_consts[name])
             if self.match(TT.LPAREN):
                 self.eat()
                 args = []

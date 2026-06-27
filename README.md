@@ -19,13 +19,19 @@ repository.
 
 Experimental. The compiler supports a deliberately small C subset:
 
-- `int`, `char`, pointers, arrays, globals and locals;
+- `int`, `char`, `long`, pointers, arrays, structs/unions, globals and locals;
 - functions and stack-based calls;
-- `if`, `while`, `for`, `break`, `continue`, `return`;
+- direct and indirect calls through function pointers;
+- `if`, `while`, `do-while`, `for`, `switch`, `goto`, `break`, `continue`, `return`;
 - arithmetic, comparisons, bitwise operators, assignment and `++`/`--`;
-- string literals and simple integer `#define` constants.
+- string and array initializers, `enum`, `typedef`, and `sizeof`;
+- integer `#define` constants and conditional `#ifdef`/`#ifndef` blocks;
+- flat `.BIN` and two-segment `.PLE` output with optional splash logos;
+- repeatable `-I` include paths and recursive quoted/angle-bracket includes.
 
-There is no full C standard library, optimizer, struct support, or preprocessor.
+There is no full C standard library, optimizer, linker, or complete C preprocessor.
+Notable limitations include designated struct initializers, separate compilation,
+and macro features beyond integer constants and conditional compilation.
 
 ## Quick Start
 
@@ -33,6 +39,13 @@ Compile a C example to an x16-PRos `.BIN`:
 
 ```sh
 ./prosc examples/cube3d.c -o examples/cube3d.bin --asm -v
+```
+
+Build a PLE with custom include directories and a splash logo:
+
+```sh
+./prosc app.c --ple -I include --logo logo.raw \
+  --desc "My App" --author "dev" -o app.ple
 ```
 
 Copy it into an x16-PRos floppy image:
@@ -76,7 +89,8 @@ Example screenshots are in `reports/`.
 prosc                  compiler CLI
 src/                   lexer, parser, AST, code generator
 runtime/pros_runtime.asm
-                       16-bit runtime and x16-PRos API wrappers
+runtime/pros_ple_runtime.asm
+                       BIN and PLE runtimes with x16-PRos API wrappers
 include/pros.h         declarations exposed to C programs
 examples/              C examples
 tools/                 QEMU monitor and screenshot helpers
@@ -91,12 +105,19 @@ during compiled C execution. This matters in real mode because BP-relative local
 accesses default to `SS`, while regular register-indirect accesses default to
 `DS`.
 
+PLE output uses separate code and data load-table entries. `CS=SS` selects the
+code/stack segment, while `DS=ES` selects globals and runtime data. The compiler
+reserves the top 4 KiB of the code segment for the stack and enforces the current
+128 KiB loader-arena limit.
+
 ## Validation
 
 Recent smoke checks:
 
 ```sh
-./prosc examples/cube3d.c -o examples/cube3d.bin --asm -v
+python3 -m unittest discover -s tests -v
+./prosc examples/cube3d.c -o /tmp/cube3d.bin -v
+./prosc examples/cube3d.c --ple -o /tmp/cube3d.ple -v
 ```
 
 The generated cube demo is under the 32 KiB native BIN limit and has been checked
