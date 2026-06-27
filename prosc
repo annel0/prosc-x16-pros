@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """
 prosc — C cross-compiler for x16-PRos
-Generates a flat 16-bit BIN file from a C source file.
+Generates a flat 16-bit BIN file (or PLE executable) from a C source file.
 
 Usage:
   prosc [options] input.c
 
 Options:
-  -o <file>     Output file (default: input.bin)
+  -o <file>     Output file (default: input.bin or input.ple with --ple)
   --asm         Keep generated .asm file
   --no-nasm     Stop after generating .asm (implies --asm)
+  -I <dir>      Add a directory to the header search path (repeatable)
+  --ple         Produce a PLE (PRos Large Executable) instead of a flat BIN
+  --desc <str>  PLE description string (max 31 chars, default: empty)
+  --author <s>  PLE author string (max 15 chars, default: empty)
+  --logo <file> PLE splash logo (up to 4096 raw bytes)
   -v, --verbose Verbose output
   -h, --help    Show this help
 """
@@ -24,36 +29,40 @@ import tempfile
 sys.path.insert(0, os.path.dirname(__file__))
 
 from src.lexer import tokenize, LexError
-from src.preprocessor import preprocess
+from src.preprocessor import preprocess, expand_includes, PreprocessError
 from src.parser import Parser, ParseError
 from src.codegen import Codegen, CodegenError
 
 
 RUNTIME_PATH = os.path.join(os.path.dirname(__file__), 'runtime', 'pros_runtime.asm')
+PLE_RUNTIME_PATH = os.path.join(os.path.dirname(__file__), 'runtime', 'pros_ple_runtime.asm')
 INCLUDE_PATH = os.path.join(os.path.dirname(__file__), 'include')
 
 
 def compile_file(src_path: str, out_path: str, *,
                  keep_asm: bool = False, no_nasm: bool = False,
-                 verbose: bool = False) -> bool:
+                 verbose: bool = False,
+                 ple: bool = False, ple_desc: str = '', ple_author: str = '',
+                 ple_logo: str | None = None,
+                 include_dirs: list[str] | None = None) -> bool:
 
     # ── Read source ──────────────────────────────────────────────
     with open(src_path, 'r', encoding='utf-8', errors='replace') as f:
         src = f.read()
 
-    # Inject pros.h if not already included (so user can omit it)
-    pros_h = os.path.join(INCLUDE_PATH, 'pros.h')
+    # Keep the historical convenience of exposing pros.h when a source has no
+    # include directives, but process all includes through the normal resolver.
     if '#include' not in src:
-        with open(pros_h, 'r') as f:
-            src = f.read() + '\n' + src
-
-    # Strip #include directives (we handle pros.h inline)
-    lines = [l for l in src.splitlines()
-             if not l.strip().startswith('#include')]
-    src = '\n'.join(lines)
+        src = '#include <pros.h>\n' + src
 
     # ── Preprocess ────────────────────────────────────────────
-    src = preprocess(src)
+    search_dirs = [*(include_dirs or []), INCLUDE_PATH]
+    try:
+        src = expand_includes(src, src_path, search_dirs)
+        src = preprocess(src)
+    except PreprocessError as e:
+        print(f"prosc: preprocess error: {e}", file=sys.stderr)
+        return False
 
     # ── Lex ──────────────────────────────────────────────────────
     try:
@@ -71,12 +80,32 @@ def compile_file(src_path: str, out_path: str, *,
 
     # ── Code generation ──────────────────────────────────────────
     try:
-        # Runtime path relative to the generated .asm file location
-        asm_path = out_path.replace('.bin', '.asm').replace('.BIN', '.ASM')
-        if asm_path == out_path:
-            asm_path = out_path + '.asm'
-
-        asm_src = Codegen(ast).generate(RUNTIME_PATH)
+        if ple:
+            logo_path = None
+            if ple_logo:
+                logo_path = os.path.abspath(ple_logo)
+                if not os.path.isfile(logo_path):
+                    print(f"prosc: logo file not found: {ple_logo}", file=sys.stderr)
+                    return False
+                if os.path.getsize(logo_path) > 4096:
+                    print("prosc: logo exceeds 4096 bytes", file=sys.stderr)
+                    return False
+            # Derive .asm path from output .ple path
+            asm_path = out_path.replace('.ple', '.asm').replace('.PLE', '.ASM')
+            if asm_path == out_path:
+                asm_path = out_path + '.asm'
+            asm_src = Codegen(ast).generate_ple(
+                PLE_RUNTIME_PATH,
+                ple_flags=0x01,
+                description=ple_desc,
+                author=ple_author,
+                logo_path=logo_path,
+            )
+        else:
+            asm_path = out_path.replace('.bin', '.asm').replace('.BIN', '.ASM')
+            if asm_path == out_path:
+                asm_path = out_path + '.asm'
+            asm_src = Codegen(ast).generate(RUNTIME_PATH)
     except CodegenError as e:
         print(f"prosc: codegen error: {e}", file=sys.stderr)
         return False
@@ -110,10 +139,18 @@ def compile_file(src_path: str, out_path: str, *,
     size = os.path.getsize(out_path)
     if verbose:
         print(f"  output: {out_path} ({size} bytes)")
-    if size > 32768:
-        print(f"prosc: warning: output is {size} bytes, exceeds 32 KB BIN limit", file=sys.stderr)
-    elif verbose:
-        print(f"  ok ({size}/32768 bytes used, {32768 - size} free)")
+    if ple:
+        if size > 131072:
+            print(f"prosc: error: PLE is {size} bytes, exceeds the 128 KiB loader arena",
+                  file=sys.stderr)
+            return False
+        if verbose:
+            print(f"  ok (PLE, {size} bytes, separate code/data segments)")
+    else:
+        if size > 32768:
+            print(f"prosc: warning: output is {size} bytes, exceeds 32 KB BIN limit", file=sys.stderr)
+        elif verbose:
+            print(f"  ok ({size}/32768 bytes used, {32768 - size} free)")
 
     return True
 
@@ -125,6 +162,16 @@ def main():
     ap.add_argument('-o', dest='output', default=None)
     ap.add_argument('--asm', action='store_true')
     ap.add_argument('--no-nasm', action='store_true')
+    ap.add_argument('-I', dest='include_dirs', action='append', default=[],
+                    metavar='DIR', help='Add a header search directory')
+    ap.add_argument('--ple', action='store_true',
+                    help='Generate PLE (PRos Large Executable) instead of flat BIN')
+    ap.add_argument('--desc', dest='desc', default='',
+                    help='PLE description string (max 31 chars)')
+    ap.add_argument('--author', dest='author', default='',
+                    help='PLE author string (max 15 chars)')
+    ap.add_argument('--logo', dest='logo', default=None,
+                    help='PLE splash logo (up to 4096 raw bytes)')
     ap.add_argument('-v', '--verbose', action='store_true')
     ap.add_argument('-h', '--help', action='store_true')
     args = ap.parse_args()
@@ -141,12 +188,17 @@ def main():
     out = args.output
     if out is None:
         base = os.path.splitext(src)[0]
-        out = base + '.bin'
+        out = base + ('.ple' if args.ple else '.bin')
 
     ok = compile_file(src, out,
                       keep_asm=args.asm or args.no_nasm,
                       no_nasm=args.no_nasm,
-                      verbose=args.verbose)
+                      verbose=args.verbose,
+                      ple=args.ple,
+                      ple_desc=args.desc,
+                      ple_author=args.author,
+                      ple_logo=args.logo,
+                      include_dirs=args.include_dirs)
     sys.exit(0 if ok else 1)
 
 

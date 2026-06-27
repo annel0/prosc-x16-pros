@@ -20,9 +20,11 @@ class Codegen:
         self.funcs: dict[str, FuncDecl] = {}
         self.locals: dict[str, tuple[int, CType]] = {}  # name -> (bp_offset, type)
         self.local_size = 0
+        self.current_return_type: CType | None = None
 
         # Struct definitions: name -> list of (field_name, CType)
         self.struct_defs: dict[str, list] = {}
+        self.struct_kinds: dict[str, str] = {}
 
         # Loop context stack: (continue_label, break_label)
         self._loops: list[tuple[str, str]] = []
@@ -48,20 +50,16 @@ class Codegen:
         return self._strings[raw]
 
     def _struct_sizeof(self, name: str) -> int:
-        """Return packed size of a struct (sum of all field sizes)."""
+        """Return packed struct size or the largest union member size."""
         fields = self.struct_defs.get(name)
         if fields is None:
             raise CodegenError(f"Unknown struct: {name}")
-        total = 0
+        sizes = []
         for fname, ftyp in fields:
-            if ftyp.base in ('struct', 'union') and not ftyp.ptr_depth:
-                total += self._struct_sizeof(ftyp.struct_name)
-            else:
-                sz = ftyp.sizeof()
-                if sz == 0:
-                    sz = self._struct_sizeof(ftyp.struct_name)
-                total += sz
-        return total
+            sizes.append(self._ctype_sizeof(ftyp))
+        if self.struct_kinds.get(name) == 'union':
+            return max(sizes, default=0)
+        return sum(sizes)
 
     def _field_offset(self, struct_name: str, field_name: str) -> tuple[int, CType]:
         """Return (byte_offset, field_type) for field in struct."""
@@ -72,13 +70,9 @@ class Codegen:
         for fname, ftyp in fields:
             if fname == field_name:
                 return offset, ftyp
-            if ftyp.base in ('struct', 'union') and not ftyp.ptr_depth:
-                offset += self._struct_sizeof(ftyp.struct_name)
-            else:
-                sz = ftyp.sizeof()
-                if sz == 0:
-                    sz = self._struct_sizeof(ftyp.struct_name)
-                offset += sz
+            if self.struct_kinds.get(struct_name) == 'union':
+                continue
+            offset += self._ctype_sizeof(ftyp)
         raise CodegenError(f"Unknown field '{field_name}' in struct '{struct_name}'")
 
     def _ctype_sizeof(self, typ: CType) -> int:
@@ -106,7 +100,9 @@ class Codegen:
 
     def _expr_type(self, expr) -> CType:
         if isinstance(expr, IntLit):
-            return CType('int')
+            # The target has a 16-bit int. Literals that do not fit in an
+            # unsigned word need the 32-bit representation emitted in DX:AX.
+            return CType('long') if expr.value > 0xFFFF else CType('int')
         if isinstance(expr, StrLit):
             return CType('char', ptr_depth=1)
         if isinstance(expr, Var):
@@ -126,6 +122,18 @@ class Codegen:
             return t.deref()
         if isinstance(expr, Cast):
             return expr.type
+        if isinstance(expr, Assign):
+            return self._expr_type(expr.target)
+        if isinstance(expr, UnaryOp):
+            if expr.op == '!':
+                return CType('int')
+            return self._expr_type(expr.expr)
+        if isinstance(expr, Ternary):
+            then_type = self._expr_type(expr.then)
+            else_type = self._expr_type(expr.else_)
+            if then_type.base == 'long' or else_type.base == 'long':
+                return CType('long', unsigned=then_type.unsigned or else_type.unsigned)
+            return then_type
         if isinstance(expr, Call):
             # Check if it's a function pointer variable call
             if expr.name in self.locals:
@@ -149,7 +157,7 @@ class Codegen:
             lt = self._expr_type(expr.left)
             rt = self._expr_type(expr.right)
             if lt.base == 'long' or rt.base == 'long':
-                return CType('long')
+                return CType('long', unsigned=lt.unsigned or rt.unsigned)
             return lt
         if isinstance(expr, FieldAccess):
             obj_type = self._expr_type(expr.obj)
@@ -190,9 +198,9 @@ class Codegen:
             self.emit(f'    mov [{gname}], ax')
             self.emit(f'    mov [{gname}+2], dx')
 
-    def _emit_widen_to_long(self):
-        """Sign-extend AX into DX:AX (int -> long promotion)."""
-        self.emit('    cwd')
+    def _emit_widen_to_long(self, unsigned: bool = False):
+        """Extend AX into DX:AX for a 16-to-32-bit promotion."""
+        self.emit('    xor dx, dx' if unsigned else '    cwd')
 
     # ── Load address of lvalue into BX ───────────────────────────────────
 
@@ -293,6 +301,10 @@ class Codegen:
                 self.emit('    mov bx, ax')
                 self.emit('    xor ah, ah')
                 self.emit('    mov al, [bx]')
+            elif t.base == 'long' and not t.ptr_depth:
+                self.emit('    mov bx, ax')
+                self.emit('    mov ax, [bx]')
+                self.emit('    mov dx, [bx+2]')
             else:
                 self.emit('    mov bx, ax')
                 self.emit('    mov ax, [bx]')
@@ -303,6 +315,9 @@ class Codegen:
             if t.is_char():
                 self.emit('    xor ah, ah')
                 self.emit('    mov al, [bx]')
+            elif t.base == 'long' and not t.ptr_depth:
+                self.emit('    mov ax, [bx]')
+                self.emit('    mov dx, [bx+2]')
             else:
                 self.emit('    mov ax, [bx]')
 
@@ -310,6 +325,8 @@ class Codegen:
             self._emit_expr(expr.expr)
             if expr.type.is_char():
                 self.emit('    and ax, 0xFF')
+            elif expr.type.base == 'long' and self._expr_type(expr.expr).base != 'long':
+                self._emit_widen_to_long(self._expr_type(expr.expr).unsigned)
 
         elif isinstance(expr, Call):
             self._emit_call(expr)
@@ -349,6 +366,9 @@ class Codegen:
             if ftyp.is_char():
                 self.emit('    xor ah, ah')
                 self.emit('    mov al, [bx]')
+            elif ftyp.base == 'long' and not ftyp.ptr_depth:
+                self.emit('    mov ax, [bx]')
+                self.emit('    mov dx, [bx+2]')
             else:
                 self.emit('    mov ax, [bx]')
 
@@ -373,16 +393,13 @@ class Codegen:
             if typ.is_fnptr:
                 fnptr_type = typ
 
-        # Push args right-to-left
-        for arg in reversed(expr.args):
-            self._emit_expr(arg)
-            arg_type = self._expr_type(arg)
-            if arg_type.base == 'long' and not arg_type.ptr_depth:
-                # long arg: push hi (DX) then lo (AX) → lo at lower offset in callee
-                self.emit('    push dx')  # hi
-                self.emit('    push ax')  # lo
-            else:
-                self.emit('    push ax')
+        if fnptr_type is not None:
+            param_types = fnptr_type.fn_params or []
+        else:
+            func = self.funcs.get(expr.name)
+            param_types = [param.type for param in func.params] if func else []
+
+        arg_size = self._emit_call_args(expr.args, param_types)
 
         if fnptr_type is not None:
             # Indirect call via function pointer variable
@@ -395,35 +412,45 @@ class Codegen:
         else:
             self.emit(f'    call _{expr.name}')
 
-        if expr.args:
-            total_sz = 0
-            for arg in expr.args:
-                at = self._expr_type(arg)
-                total_sz += 4 if (at.base == 'long' and not at.ptr_depth) else 2
-            self.emit(f'    add sp, {total_sz}')
+        if arg_size:
+            self.emit(f'    add sp, {arg_size}')
+
+    def _emit_call_args(self, args: list, param_types: list[CType]) -> int:
+        """Push call arguments and return their total stack size.
+
+        Formal parameter types control argument width. In particular, an int
+        passed to a long parameter must be sign-extended and occupy two words.
+        """
+        total_size = 0
+        for index in range(len(args) - 1, -1, -1):
+            arg = args[index]
+            self._emit_expr(arg)
+            actual_type = self._expr_type(arg)
+            expected_type = param_types[index] if index < len(param_types) else actual_type
+            pass_long = expected_type.base == 'long' and not expected_type.ptr_depth
+            if pass_long:
+                if actual_type.base != 'long':
+                    self._emit_widen_to_long(actual_type.unsigned)
+                # Push high then low so the low word is at the lower address.
+                self.emit('    push dx')
+                self.emit('    push ax')
+                total_size += 4
+            else:
+                self.emit('    push ax')
+                total_size += 2
+        return total_size
 
     def _emit_indirect_call(self, expr: IndirectCall):
         """Emit code for (*fp)(args) or expr(args) indirect call."""
-        # Push args right-to-left
-        for arg in reversed(expr.args):
-            self._emit_expr(arg)
-            arg_type = self._expr_type(arg)
-            if arg_type.base == 'long' and not arg_type.ptr_depth:
-                # long arg: push hi (DX) then lo (AX) → lo at lower offset in callee
-                self.emit('    push dx')  # hi
-                self.emit('    push ax')  # lo
-            else:
-                self.emit('    push ax')
+        ptr_type = self._expr_type(expr.ptr_expr)
+        param_types = ptr_type.fn_params if ptr_type.is_fnptr and ptr_type.fn_params else []
+        arg_size = self._emit_call_args(expr.args, param_types)
         # Evaluate ptr_expr -> AX, then call via BX
         self._emit_expr(expr.ptr_expr)
         self.emit('    mov bx, ax')
         self.emit('    call bx')
-        if expr.args:
-            total_sz = 0
-            for arg in expr.args:
-                at = self._expr_type(arg)
-                total_sz += 4 if (at.base == 'long' and not at.ptr_depth) else 2
-            self.emit(f'    add sp, {total_sz}')
+        if arg_size:
+            self.emit(f'    add sp, {arg_size}')
 
     def _emit_assign(self, expr: Assign):
         t = self._expr_type(expr.target)
@@ -433,6 +460,9 @@ class Codegen:
             self._emit_expr(expr.value)
             # For long: DX:AX; for others: AX
             if is_long_assign:
+                value_type = self._expr_type(expr.value)
+                if value_type.base != 'long':
+                    self._emit_widen_to_long(value_type.unsigned)
                 self.emit('    push dx')
                 self.emit('    push ax')
                 self._lvalue_addr(expr.target)
@@ -453,7 +483,7 @@ class Codegen:
                 # promote right to long if needed
                 vt = self._expr_type(expr.value)
                 if vt.base != 'long':
-                    self._emit_widen_to_long()
+                    self._emit_widen_to_long(vt.unsigned)
                 # right: DX:AX; move to CX:BX
                 self.emit('    mov cx, dx')
                 self.emit('    mov bx, ax')
@@ -467,8 +497,17 @@ class Codegen:
                     self.emit('    sub ax, bx')
                     self.emit('    sbb dx, cx')
                 elif expr.op == '*=':
-                    # simplified: 16x16->32 via MUL (only lo words)
-                    self.emit('    imul bx')  # DX:AX = AX * BX (signed 16x16->32)
+                    self.emit('    call __long_mul')
+                elif expr.op in ('/=', '%='):
+                    helper = '__ulong_divmod' if t.unsigned else '__long_divmod'
+                    self.emit(f'    call {helper}')
+                    if expr.op == '%=':
+                        self.emit('    mov ax, bx')
+                        self.emit('    mov dx, cx')
+                elif expr.op in ('&=', '|=', '^='):
+                    ins = {'&=': 'and', '|=': 'or', '^=': 'xor'}[expr.op]
+                    self.emit(f'    {ins} ax, bx')
+                    self.emit(f'    {ins} dx, cx')
                 else:
                     raise CodegenError(f"Long compound op '{expr.op}' not supported")
                 self.emit('    push dx')
@@ -512,18 +551,48 @@ class Codegen:
             self.emit('    mov [bx], ax')
 
     def _emit_unary(self, expr: UnaryOp):
+        value_type = self._expr_type(expr.expr)
+        is_long = value_type.base == 'long' and not value_type.ptr_depth
+
+        if expr.op in ('++', '--') and is_long:
+            self._lvalue_addr(expr.expr)
+            self.emit('    mov ax, [bx]')
+            self.emit('    mov dx, [bx+2]')
+            if not expr.prefix:
+                self.emit('    push dx')
+                self.emit('    push ax')
+            if expr.op == '++':
+                self.emit('    add ax, 1')
+                self.emit('    adc dx, 0')
+            else:
+                self.emit('    sub ax, 1')
+                self.emit('    sbb dx, 0')
+            self.emit('    mov [bx], ax')
+            self.emit('    mov [bx+2], dx')
+            if not expr.prefix:
+                self.emit('    pop ax')
+                self.emit('    pop dx')
+            return
+
         if expr.prefix:
             if expr.op == '-':
                 self._emit_expr(expr.expr)
                 self.emit('    neg ax')
+                if is_long:
+                    self.emit('    adc dx, 0')
+                    self.emit('    neg dx')
             elif expr.op == '!':
                 self._emit_expr(expr.expr)
+                if is_long:
+                    self.emit('    or ax, dx')
                 self.emit('    test ax, ax')
                 self.emit('    setz al')
                 self.emit('    xor ah, ah')
             elif expr.op == '~':
                 self._emit_expr(expr.expr)
                 self.emit('    not ax')
+                if is_long:
+                    self.emit('    not dx')
             elif expr.op in ('++', '--'):
                 ins = 'inc' if expr.op == '++' else 'dec'
                 t = self._expr_type(expr.expr)
@@ -614,13 +683,13 @@ class Codegen:
             # ── 32-bit operations: left -> DX:AX, right -> CX:BX ────────────
             self._emit_expr(expr.left)
             if lt.base != 'long':
-                self._emit_widen_to_long()
+                self._emit_widen_to_long(lt.unsigned)
             # save left DX:AX on stack (push DX first, then AX)
             self.emit('    push dx')
             self.emit('    push ax')
             self._emit_expr(expr.right)
             if rt.base != 'long':
-                self._emit_widen_to_long()
+                self._emit_widen_to_long(rt.unsigned)
             # right operand in DX:AX -> move to CX:BX
             self.emit('    mov cx, dx')
             self.emit('    mov bx, ax')
@@ -636,28 +705,27 @@ class Codegen:
                 self.emit(f'    {lo_ins} ax, bx')
                 self.emit(f'    {hi_ins} dx, cx')
             elif op == '*':
-                # 16x16->32 signed multiply (simplified: only lo words)
-                # AX = AX_lo (already in ax), BX = BX (lo of right)
-                self.emit('    imul bx')  # DX:AX = AX * BX signed 16x16->32
+                self.emit('    call __long_mul')
             elif op in ('/', '%'):
-                # 32/16: dividend DX:AX, divisor BX (lo word of right)
-                # If BX is 0 this would trap, but that's C-standard UB
-                self.emit('    idiv bx')  # AX=quotient, DX=remainder
+                helper = '__ulong_divmod' if (lt.unsigned or rt.unsigned) else '__long_divmod'
+                self.emit(f'    call {helper}')
                 if op == '%':
-                    self.emit('    mov ax, dx')
-                    self.emit('    xor dx, dx')  # sign-extend quotient to DX:AX
-                else:
-                    self.emit('    xor dx, dx')
+                    self.emit('    mov ax, bx')
+                    self.emit('    mov dx, cx')
+            elif op in ('&', '|', '^'):
+                ins = {'&': 'and', '|': 'or', '^': 'xor'}[op]
+                self.emit(f'    {ins} ax, bx')
+                self.emit(f'    {ins} dx, cx')
             elif op == '<<':
                 # DX:AX << CL
                 self.emit('    mov cl, bl')   # count in CL
                 self.emit('    shld dx, ax, cl')
                 self.emit('    shl ax, cl')
             elif op == '>>':
-                # DX:AX >> CL (arithmetic)
+                # DX:AX >> CL (logical for unsigned, arithmetic for signed)
                 self.emit('    mov cl, bl')
                 self.emit('    shrd ax, dx, cl')
-                self.emit('    sar dx, cl')
+                self.emit(f'    {"shr" if lt.unsigned else "sar"} dx, cl')
             elif op in cmp_ops:
                 # 32-bit signed comparison
                 lbl_t = self.label(); lbl_e = self.label()
@@ -671,13 +739,13 @@ class Codegen:
                     self.emit(f'{lbl_hi_eq}:')
                     self.emit(f'    j{cmp_ops[op]} {lbl_t}')
                 elif op in ('<', '<='):
-                    self.emit(f'    jl {lbl_t}')   # hi < cx_hi → true
-                    self.emit(f'    jg {lbl_e}')   # hi > cx_hi → false
+                    self.emit(f'    j{"b" if (lt.unsigned or rt.unsigned) else "l"} {lbl_t}')
+                    self.emit(f'    j{"a" if (lt.unsigned or rt.unsigned) else "g"} {lbl_e}')
                     self.emit('    cmp ax, bx')    # hi equal → compare lo
                     self.emit(f'    j{"b" if op == "<" else "be"} {lbl_t}')
                 elif op in ('>', '>='):
-                    self.emit(f'    jg {lbl_t}')   # hi > cx_hi → true
-                    self.emit(f'    jl {lbl_e}')   # hi < cx_hi → false
+                    self.emit(f'    j{"a" if (lt.unsigned or rt.unsigned) else "g"} {lbl_t}')
+                    self.emit(f'    j{"b" if (lt.unsigned or rt.unsigned) else "l"} {lbl_e}')
                     self.emit('    cmp ax, bx')    # hi equal → compare lo
                     self.emit(f'    j{"a" if op == ">" else "ae"} {lbl_t}')
                 self.emit(f'{lbl_e}:')
@@ -770,6 +838,11 @@ class Codegen:
         elif isinstance(stmt, ReturnStmt):
             if stmt.expr is not None:
                 self._emit_expr(stmt.expr)
+                expr_type = self._expr_type(stmt.expr)
+                if (self.current_return_type is not None and
+                        self.current_return_type.base == 'long' and
+                        expr_type.base != 'long'):
+                    self._emit_widen_to_long(expr_type.unsigned)
             self.emit(f'    jmp {ret_label}')
 
         elif isinstance(stmt, IfStmt):
@@ -883,6 +956,62 @@ class Codegen:
         else:
             raise CodegenError(f"Unknown stmt: {type(stmt).__name__}")
 
+    def _initializer_entries(self, typ: CType, init, base_offset: int = 0) -> list:
+        """Flatten a positional aggregate initializer into scalar entries."""
+        if typ.array_sizes:
+            if isinstance(init, IntLit) and init.value == 0:
+                init = InitList([])
+            if not isinstance(init, InitList):
+                raise CodegenError("array initializer must use braces")
+            count = typ.array_sizes[0]
+            if len(init.items) > count:
+                raise CodegenError("too many values in array initializer")
+            inner = CType(typ.base, typ.unsigned, typ.ptr_depth,
+                          typ.array_sizes[1:], typ.struct_name,
+                          typ.is_fnptr, typ.fn_ret, typ.fn_params)
+            item_size = self._ctype_sizeof(inner)
+            entries = []
+            for index in range(count):
+                value = init.items[index] if index < len(init.items) else IntLit(0)
+                entries.extend(self._initializer_entries(
+                    inner, value, base_offset + index * item_size))
+            return entries
+
+        if typ.base in ('struct', 'union') and not typ.ptr_depth:
+            if isinstance(init, IntLit) and init.value == 0:
+                init = InitList([])
+            if not isinstance(init, InitList):
+                raise CodegenError(f"{typ.base} initializer must use braces")
+            fields = self.struct_defs.get(typ.struct_name)
+            if fields is None:
+                raise CodegenError(f"Unknown {typ.base}: {typ.struct_name}")
+            limit = 1 if typ.base == 'union' else len(fields)
+            if len(init.items) > limit:
+                raise CodegenError(f"too many values in {typ.base} initializer")
+            entries = []
+            offset = 0
+            for index, (_, field_type) in enumerate(fields[:limit]):
+                value = init.items[index] if index < len(init.items) else IntLit(0)
+                entries.extend(self._initializer_entries(
+                    field_type, value, base_offset + offset))
+                if typ.base != 'union':
+                    offset += self._ctype_sizeof(field_type)
+            return entries
+
+        if isinstance(init, InitList):
+            if len(init.items) != 1:
+                raise CodegenError("scalar initializer requires exactly one value")
+            init = init.items[0]
+        return [(base_offset, typ, init)]
+
+    @staticmethod
+    def _constant_initializer_value(expr) -> int | None:
+        if isinstance(expr, IntLit):
+            return expr.value
+        if isinstance(expr, UnaryOp) and expr.op == '-' and isinstance(expr.expr, IntLit):
+            return -expr.expr.value
+        return None
+
     def _alloc_local(self, decl: VarDecl):
         typ = decl.type
         sz = self._ctype_sizeof(typ)
@@ -892,17 +1021,19 @@ class Codegen:
         self.locals[decl.name] = (off, typ)
         if decl.init is not None:
             if isinstance(decl.init, InitList):
-                # Array initializer: store each element
-                is_char = typ.base == 'char' and typ.ptr_depth == 0
-                esz = 1 if is_char else 2
-                base_off = off
-                for i, item in enumerate(decl.init.items):
-                    elem_off = base_off + i * esz
+                for elem_off, elem_type, item in self._initializer_entries(typ, decl.init):
                     self._emit_expr(item)
-                    if is_char:
-                        self.emit(f'    mov [bp{elem_off:+d}], al')
+                    target_off = off + elem_off
+                    if elem_type.base == 'long' and not elem_type.ptr_depth:
+                        item_type = self._expr_type(item)
+                        if item_type.base != 'long':
+                            self._emit_widen_to_long(item_type.unsigned)
+                        self.emit(f'    mov [bp{target_off:+d}], ax')
+                        self.emit(f'    mov [bp{target_off+2:+d}], dx')
+                    elif elem_type.is_char():
+                        self.emit(f'    mov [bp{target_off:+d}], al')
                     else:
-                        self.emit(f'    mov [bp{elem_off:+d}], ax')
+                        self.emit(f'    mov [bp{target_off:+d}], ax')
             elif isinstance(decl.init, str) and typ.array_sizes:
                 # string init for char array
                 lbl = self.str_label(decl.init)
@@ -916,7 +1047,7 @@ class Codegen:
                     # promote int init to long if needed
                     init_type = self._expr_type(decl.init)
                     if init_type.base != 'long':
-                        self._emit_widen_to_long()
+                        self._emit_widen_to_long(init_type.unsigned)
                     self.emit(f'    mov [bp{off:+d}], ax')
                     self.emit(f'    mov [bp{off+2:+d}], dx')
                 elif typ.is_char():
@@ -932,6 +1063,7 @@ class Codegen:
 
         self.locals = {}
         self.local_size = 0
+        self.current_return_type = func.ret_type
 
         # Params: bp+4 = first, bp+6 = second, ...
         offset = 4
@@ -981,20 +1113,25 @@ class Codegen:
             byte_str = ', '.join(str(b) for b in bs) + ', 0'
             self.data.append(f'{name}: db {byte_str}')
         elif isinstance(gv.init, InitList):
-            # Array initializer {1, 2, 3}
-            is_char = typ.base == 'char' and typ.ptr_depth == 0
-            directive = 'db' if is_char else 'dw'
-            parts = []
-            for item in gv.init.items:
-                if isinstance(item, IntLit):
-                    mask = 0xFF if is_char else 0xFFFF
-                    parts.append(str(item.value & mask))
-                elif isinstance(item, UnaryOp) and item.op == '-' and isinstance(item.expr, IntLit):
-                    val = (-item.expr.value) & (0xFF if is_char else 0xFFFF)
-                    parts.append(str(val))
-                else:
-                    parts.append('0  ; non-constant')
-            self.data.append(f'{name}: {directive} {", ".join(parts)}')
+            entries = self._initializer_entries(typ, gv.init)
+            self.data.append(f'{name}:')
+            cursor = 0
+            for elem_off, elem_type, item in entries:
+                if elem_off > cursor:
+                    self.data.append(f'    times {elem_off - cursor} db 0')
+                    cursor = elem_off
+                value = self._constant_initializer_value(item)
+                if value is None:
+                    raise CodegenError(f"global initializer for {gv.name} is not constant")
+                elem_size = self._ctype_sizeof(elem_type)
+                directive = {1: 'db', 2: 'dw', 4: 'dd'}.get(elem_size)
+                if directive is None:
+                    raise CodegenError("unsupported scalar size in aggregate initializer")
+                mask = (1 << (elem_size * 8)) - 1
+                self.data.append(f'    {directive} {value & mask}')
+                cursor += elem_size
+            if cursor < sz:
+                self.data.append(f'    times {sz - cursor} db 0')
         elif isinstance(gv.init, IntLit):
             if typ.base == 'long' and not typ.ptr_depth:
                 lo = gv.init.value & 0xFFFF
@@ -1023,6 +1160,8 @@ class Codegen:
         # Program decls may include struct defs attached as attributes
         if hasattr(self.program, 'struct_defs'):
             self.struct_defs.update(self.program.struct_defs)
+        if hasattr(self.program, 'struct_kinds'):
+            self.struct_kinds.update(self.program.struct_kinds)
 
         # First pass: register all declarations
         for decl in self.program.decls:
@@ -1053,3 +1192,132 @@ class Codegen:
             self.emit(line)
 
         return '\n'.join(self.out)
+
+    def generate_ple(self, runtime_path: str, ple_flags: int = 0x01,
+                     description: str = '', author: str = '',
+                     logo_path: str | None = None) -> str:
+        """Generate a PLE (PRos Large Executable) NASM source.
+
+        The output uses NASM sections (-f bin with explicit section layout):
+          .plehdr  -- 64-byte header + 4096-byte logo (at file offset 0)
+          .pletbl  -- 16-byte load table (code + data entries)
+          .pleseg_code -- runtime and generated code (vstart=0)
+          .pleseg_data -- runtime state, strings and globals (vstart=0)
+        """
+        # First pass: collect struct definitions
+        if hasattr(self.program, 'struct_defs'):
+            self.struct_defs.update(self.program.struct_defs)
+        if hasattr(self.program, 'struct_kinds'):
+            self.struct_kinds.update(self.program.struct_kinds)
+
+        # Register all declarations
+        for decl in self.program.decls:
+            if isinstance(decl, GlobalVar):
+                self.globals[decl.name] = decl
+            elif isinstance(decl, FuncDecl):
+                self.funcs[decl.name] = decl
+
+        # ── Helper: pad string to fixed byte count ──────────────────
+        def _padded_str(s: str, length: int) -> str:
+            """Return NASM db directive for s null-terminated and padded to length bytes."""
+            bs = s.encode('ascii', errors='replace')[:length - 1]
+            byte_part = ', '.join([*(str(b) for b in bs), '0'])
+            pad_count = length - len(bs) - 1
+            lines = [f'    db {byte_part}']
+            if pad_count > 0:
+                lines.append(f'    times {pad_count} db 0')
+            return '\n'.join(lines)
+
+        o = []  # output lines
+
+        o.append('[BITS 16]')
+        o.append('')
+        o.append('; ── PLE header (64 bytes at file start) ──────────────────────────')
+        o.append('SECTION .plehdr progbits start=0')
+        o.append(f'    db \'P\', \'L\', \'E\', {ple_flags}  ; magic + flags')
+        o.append('    dw 1                               ; version')
+        o.append('    dw 0                               ; entry rel-seg id')
+        o.append('    dw _ple_entry                      ; entry IP')
+        o.append('    dw 0                               ; stack rel-seg id (code)')
+        o.append('    dw 0xFFFE                          ; stack SP')
+        o.append('    dw 2                               ; load table entry count')
+        o.append('; description (32 bytes):')
+        o.append(_padded_str(description, 32))
+        o.append('; author (16 bytes):')
+        o.append(_padded_str(author, 16))
+        o.append('')
+        o.append('; ── Logo (4096 bytes) ────────────────────────────────────────────')
+        if logo_path:
+            nasm_logo_path = logo_path.replace('\\', '/').replace('"', '\\"')
+            o.append('__ple_logo_start:')
+            o.append(f'    incbin "{nasm_logo_path}"')
+            o.append('__ple_logo_end:')
+            o.append('    times 4096 - (__ple_logo_end - __ple_logo_start) db 0')
+        else:
+            o.append('    times 4096 db 0')
+        o.append('')
+        o.append('; ── Load table (8 bytes x 2 entries) ────────────────────────────')
+        o.append('SECTION .pletbl progbits follows=.plehdr')
+        o.append('    dw 0                               ; rel-seg 0')
+        o.append('    dd section..pleseg_code.start      ; file offset of segment data')
+        o.append('    dw __ple_code_size                 ; segment size in bytes')
+        o.append('    dw 1                               ; rel-seg 1')
+        o.append('    dd section..pleseg_data.start      ; file offset of segment data')
+        o.append('    dw __ple_data_size                 ; segment size in bytes')
+        o.append('')
+        o.append('; ── Code segment ─────────────────────────────────────────────────')
+        o.append('SECTION .pleseg_code progbits follows=.pletbl vstart=0 align=16')
+        o.append('')
+        o.append('; runtime (inlined from PLE runtime):')
+
+        # Inline the PLE runtime source
+        with open(runtime_path, 'r', encoding='utf-8') as f:
+            runtime_src = f.read()
+        data_marker = '; ── Internal data ─────────────────────────────────────────────────'
+        if data_marker not in runtime_src:
+            raise CodegenError("PLE runtime has no internal-data marker")
+        runtime_code, runtime_data = runtime_src.split(data_marker, 1)
+        o.append(runtime_code.rstrip())
+        o.append('')
+
+        # Save current out and work on self.out for _emit_func / _emit_global
+        saved_out = self.out
+        self.out = []
+
+        # Emit functions
+        for decl in self.program.decls:
+            if isinstance(decl, FuncDecl):
+                self._emit_func(decl)
+
+        generated_code = '\n'.join(self.out)
+        self.out = []
+
+        # Collect generated data after all functions have registered strings.
+        for decl in self.program.decls:
+            if isinstance(decl, GlobalVar):
+                self._emit_global(decl)
+        self.out = saved_out
+
+        o.append(generated_code)
+        o.append('')
+        o.append('__ple_code_end:')
+        o.append('__ple_code_size equ $ - $$')
+        o.append('%if __ple_code_size > 0xF000')
+        o.append('    %error "PLE code segment exceeds 60 KiB (4 KiB reserved for stack)"')
+        o.append('%endif')
+        o.append('')
+        o.append('; ── Data + stack segment ─────────────────────────────────────────')
+        o.append('SECTION .pleseg_data progbits follows=.pleseg_code vstart=0 align=16')
+        o.append(data_marker)
+        o.append(runtime_data.strip())
+        o.append('')
+        o.append('; === generated data ===')
+        o.extend(self.data)
+        o.append('__ple_data_end:')
+        o.append('__ple_data_size equ $ - $$')
+        o.append('%if __ple_data_size > 0xFFFF')
+        o.append('    %error "PLE data segment exceeds 64 KiB"')
+        o.append('%endif')
+        o.append('')
+
+        return '\n'.join(o)

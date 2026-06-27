@@ -45,6 +45,7 @@ int  pros_fwrite(const char *name, int buf, int size);
 int  pros_fexists(const char *name);
 int  pros_fdel(const char *name);
 int  pros_fsize(const char *name);
+int  pros_flist(char *entries, long *total_size); /* returns entry count */
 
 /* ── File system (dev-branch extensions) ─────────────────────── */
 int  pros_ftouch(const char *name);
@@ -103,6 +104,8 @@ void pros_task_exit(void);               /* does not return */
 void pros_yield(void);
 void pros_sleep(int ticks);              /* 1 tick ~= 55 ms */
 int  pros_task_id(void);
+int  pros_query_task(int id, int *base_seg); /* AX=state|flags, base segment via pointer */
+int  pros_task_name(int id, char *dest);      /* dest must hold at least 16 bytes */
 int  pros_getkey_yield(void);            /* blocking, yields while waiting */
 void pros_kill_task(int id);
 

@@ -183,6 +183,33 @@ _pros_cls_theme:
 
 ; ── INT 0x22 File System API ──────────────────────────────────────
 
+; int pros_flist(char *entries, long *total_size)
+; Returns the number of 18-byte entries, or -1 on error.
+_pros_flist:
+    push bp
+    mov bp, sp
+    push si
+    push di
+    mov si, [bp+4]
+    mov ah, 0x01
+    int 0x22
+    jc .error
+    mov di, [bp+6]
+    test di, di
+    jz .no_size
+    mov [di], bx
+    mov [di+2], cx
+.no_size:
+    mov ax, dx
+    jmp .done
+.error:
+    mov ax, -1
+.done:
+    pop di
+    pop si
+    pop bp
+    ret
+
 ; int pros_fload(const char *name, int addr)  -- returns file size or -1
 _pros_fload:
     push bp
@@ -626,6 +653,51 @@ _pros_task_id:
     ; AL = task id, zero-extended to AX already (kernel sets AH=0)
     ret
 
+; int pros_query_task(int id, int *base_seg)
+; Returns AL=state/AH=flags, or -1 on invalid id.
+_pros_query_task:
+    push bp
+    mov bp, sp
+    push bx
+    push di
+    mov bx, [bp+4]
+    mov ah, 0x17
+    int 0x23
+    jc .error
+    mov di, [bp+6]
+    test di, di
+    jz .done
+    mov [di], cx
+    jmp .done
+.error:
+    mov ax, -1
+.done:
+    pop di
+    pop bx
+    pop bp
+    ret
+
+; int pros_task_name(int id, char *dest)
+_pros_task_name:
+    push bp
+    mov bp, sp
+    push bx
+    push di
+    mov bx, [bp+4]
+    mov di, [bp+6]
+    mov ah, 0x19
+    int 0x23
+    jc .error
+    xor ax, ax
+    jmp .done
+.error:
+    mov ax, -1
+.done:
+    pop di
+    pop bx
+    pop bp
+    ret
+
 ; int pros_getkey_yield(void)  -- AH=0x16, ret AX=key
 _pros_getkey_yield:
     mov ah, 0x16
@@ -1043,6 +1115,114 @@ _pros_mandel:
     pop di
     pop si
     pop bp
+    ret
+
+; ── 32-bit arithmetic helpers ─────────────────────────────────────
+; Inputs use DX:AX for the left operand and CX:BX for the right.
+
+; DX:AX = low 32 bits of (DX:AX * CX:BX)
+__long_mul:
+    push si
+    push di
+    mov si, ax                  ; left low
+    mov di, dx                  ; left high
+    mul bx                      ; left.low * right.low
+    push ax                     ; result low
+    push dx                     ; base result high
+    mov ax, si
+    mul cx                      ; low word of left.low * right.high
+    mov cx, ax
+    mov ax, di
+    mul bx                      ; low word of left.high * right.low
+    add ax, cx
+    pop dx
+    add dx, ax
+    pop ax
+    pop di
+    pop si
+    ret
+
+; Unsigned division. Quotient -> DX:AX, remainder -> CX:BX.
+__ulong_divmod:
+    push bp
+    push si
+    push di
+    mov si, cx
+    or si, bx
+    jz .divide_by_zero
+    xor si, si                  ; remainder low
+    xor di, di                  ; remainder high
+    mov bp, 32
+.loop:
+    shl ax, 1
+    rcl dx, 1
+    rcl si, 1
+    rcl di, 1
+    cmp di, cx
+    jb .next
+    ja .subtract
+    cmp si, bx
+    jb .next
+.subtract:
+    sub si, bx
+    sbb di, cx
+    or ax, 1
+.next:
+    dec bp
+    jnz .loop
+    mov bx, si
+    mov cx, di
+    jmp .done
+.divide_by_zero:
+    xor ax, ax
+    xor dx, dx
+    xor bx, bx
+    xor cx, cx
+.done:
+    pop di
+    pop si
+    pop bp
+    ret
+
+; Signed division. Quotient -> DX:AX, remainder -> CX:BX.
+__long_divmod:
+    push si
+    push di
+    xor si, si                  ; bit 0: dividend negative, bit 1: divisor negative
+    test dx, 0x8000
+    jz .dividend_positive
+    or si, 1
+    neg ax
+    adc dx, 0
+    neg dx
+.dividend_positive:
+    test cx, 0x8000
+    jz .divisor_positive
+    or si, 2
+    neg bx
+    adc cx, 0
+    neg cx
+.divisor_positive:
+    call __ulong_divmod
+    mov di, si
+    and di, 3
+    cmp di, 1
+    je .negate_quotient
+    cmp di, 2
+    jne .quotient_done
+.negate_quotient:
+    neg ax
+    adc dx, 0
+    neg dx
+.quotient_done:
+    test si, 1
+    jz .remainder_done
+    neg bx
+    adc cx, 0
+    neg cx
+.remainder_done:
+    pop di
+    pop si
     ret
 
 ; ── Internal data ─────────────────────────────────────────────────

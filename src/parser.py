@@ -13,6 +13,7 @@ class Parser:
         self.typedefs: dict[str, CType] = {}
         # struct_defs: name -> list of (field_name, CType)
         self.struct_defs: dict[str, list] = {}
+        self.struct_kinds: dict[str, str] = {}
         self.enum_consts: dict[str, int] = {}
 
     def peek(self) -> Token:
@@ -42,6 +43,7 @@ class Parser:
                 decls.extend(result)
         prog = Program(decls)
         prog.struct_defs = self.struct_defs
+        prog.struct_kinds = self.struct_kinds
         return prog
 
     def _top_decl(self) -> list:
@@ -64,6 +66,7 @@ class Parser:
                     alias = self.eat(TT.IDENT).value
                     name = struct_name if struct_name else alias
                     self.struct_defs[name] = fields
+                    self.struct_kinds[name] = kind
                     self.typedefs[alias] = CType(base=kind, struct_name=name)
                     self.eat(TT.SEMI)
                     return []
@@ -76,8 +79,20 @@ class Parser:
                     return []
             else:
                 typ = self._type()
-                alias = self.eat(TT.IDENT).value
-                self.typedefs[alias] = typ
+                if self.match(TT.LPAREN):
+                    # typedef int (*BinaryOp)(int, int);
+                    self.eat(TT.LPAREN)
+                    self.eat(TT.STAR)
+                    alias = self.eat(TT.IDENT).value
+                    self.eat(TT.RPAREN)
+                    self.eat(TT.LPAREN)
+                    fn_params = self._fnptr_param_types()
+                    self.eat(TT.RPAREN)
+                    self.typedefs[alias] = CType(
+                        'int', is_fnptr=True, fn_ret=typ, fn_params=fn_params)
+                else:
+                    alias = self.eat(TT.IDENT).value
+                    self.typedefs[alias] = typ
                 self.eat(TT.SEMI)
                 return []
 
@@ -181,29 +196,44 @@ class Parser:
             fields = self._parse_struct_body()
             if struct_name:
                 self.struct_defs[struct_name] = fields
+                self.struct_kinds[struct_name] = kind
 
             # Could be followed by variable name(s) or just semicolon
             if self.match(TT.SEMI):
                 self.eat()
                 return []
 
-            # Variable declarations of this struct type
-            typ = CType(base=kind, struct_name=struct_name or '')
-            result = []
+        # One or more variables, optionally initialized.
+        base_type = CType(base=kind, struct_name=struct_name or '')
+        result = []
+        while True:
             var_name = self.eat(TT.IDENT).value
-            result.append(GlobalVar(typ, var_name, None, False))
-            while self.match(TT.COMMA):
+            array_sizes = []
+            while self.match(TT.LBRACKET):
                 self.eat()
-                vn = self.eat(TT.IDENT).value
-                result.append(GlobalVar(typ, vn, None, False))
-            self.eat(TT.SEMI)
-            return result
-        else:
-            # struct Tag varname; -- variable declaration
-            typ = CType(base=kind, struct_name=struct_name or '')
-            var_name = self.eat(TT.IDENT).value
-            self.eat(TT.SEMI)
-            return [GlobalVar(typ, var_name, None, False)]
+                if self.match(TT.RBRACKET):
+                    array_sizes.append(0)
+                else:
+                    array_sizes.append(self._const_int())
+                self.eat(TT.RBRACKET)
+            typ = base_type
+            if array_sizes:
+                typ = CType(base_type.base, base_type.unsigned, base_type.ptr_depth,
+                            array_sizes, base_type.struct_name)
+            init = None
+            if self.match(TT.EQ):
+                self.eat()
+                init = self._init_value(typ)
+            if isinstance(init, InitList) and typ.array_sizes and typ.array_sizes[0] == 0:
+                typ = CType(typ.base, typ.unsigned, typ.ptr_depth,
+                            [len(init.items)] + list(typ.array_sizes[1:]),
+                            typ.struct_name)
+            result.append(GlobalVar(typ, var_name, init, False))
+            if not self.match(TT.COMMA):
+                break
+            self.eat()
+        self.eat(TT.SEMI)
+        return result
 
     def _parse_struct_body(self) -> list:
         """Parse { field; field; } and return list of (name, CType)."""
@@ -302,7 +332,9 @@ class Parser:
                 while self.match(TT.STAR):
                     self.eat(); ptr_depth += 1
                 return CType(resolved.base, resolved.unsigned, ptr_depth,
-                             list(resolved.array_sizes), resolved.struct_name)
+                             list(resolved.array_sizes), resolved.struct_name,
+                             resolved.is_fnptr, resolved.fn_ret,
+                             list(resolved.fn_params or []))
             raise ParseError(f"Line {tok.line}: expected type, got {tok.value!r}")
 
         ptr_depth = 0
